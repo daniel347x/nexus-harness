@@ -1584,3 +1584,149 @@ def test_compose_delivered_text_and_format_mail_row_expose_stored_reply_to(
         assert not hasattr(oc_engage, "_room_context")
     finally:
         store.close()
+
+
+def test_recipient_disposition_turn_gated_advisories_for_opencode_and_unified_neon_live_and_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ap:3DT500] rev 2:
+    - OpenCode turn=='running' and turn=='not known' suppress last_turn_failed advisory; turn=='idle' preserves it.
+    - Neon recipient_disposition uses the ONE Room._neon_turn rule on BOTH live=True and live=False:
+      prompt open -> []; alive uncertain -> []; no prompt open -> ['last_turn_failed'];
+      stopped/gone without open passed -> ['last_turn_failed']; stopped/gone with open passed -> []."""
+    boot_id = _setup_fake_proc(tmp_path, monkeypatch, alive_pids=((7701, 8801),))
+    store = _open_store(tmp_path, "3dt500_disp.sqlite3")
+    try:
+        # OpenCode session with older failed idle.
+        _seed_session(store, "ses_oc_disp", engine="opencode", role="worker")
+        monkeypatch.setattr("oc_client.oc_session", lambda sid: {"id": sid, "location": {"directory": "/native/loc"}})
+        monkeypatch.setattr(
+            "oc_client.oc_models",
+            lambda *, directory: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000}}],
+        )
+        idle_calls: list[str] = []
+
+        def fake_recent(sid: str, *, n: int = 20, type: str | None = None):  # noqa: A002
+            if type == "idle":
+                idle_calls.append(sid)
+                return [
+                    {
+                        "id": "msg_idle_old_fail",
+                        "type": "idle",
+                        "time": {"created": 1_797_900_000_000},
+                        "outcome": "failed",
+                        "error": {"type": "provider.timeout", "message": "old timeout", "status": 504},
+                    }
+                ]
+            return [
+                {
+                    "id": "msg_asst_1",
+                    "type": "assistant",
+                    "time": {"created": 1_797_904_499_000, "completed": 1_797_904_500_000},
+                    "finish": "stop",
+                    "model": {"providerID": "xai", "id": "grok-4.7"},
+                    "tokens": {"input": 100, "output": 20, "reasoning": 0, "cache": {"read": 1000, "write": 0}},
+                }
+            ]
+
+        monkeypatch.setattr("oc_client.oc_recent_messages", fake_recent)
+
+        # Neon sessions:
+        # 1. Alive + prior reply_error + newer passed unreplied prompt (turn == 'prompt open') -> advisories == []
+        _seed_session(store, "agy-open-after-err", engine="antigravity", pid=7701, pid_start=8801, boot_id=boot_id)
+        # 2. Alive + prior reply_error + uncertain state='not known' (turn == 'not known') -> advisories == []
+        _seed_session(store, "agy-unc-after-err", engine="antigravity", pid=7701, pid_start=8801, boot_id=boot_id)
+        # 3. Alive + prior reply_error + no open prompt (turn == 'no prompt open') -> advisories == ['last_turn_failed']
+        _seed_session(store, "agy-idle-err", engine="antigravity", pid=7701, pid_start=8801, boot_id=boot_id)
+        # 4. Stopped/gone + prior reply_error + no open passed prompt -> advisories == ['last_turn_failed']
+        _seed_session(
+            store,
+            "agy-gone-err",
+            engine="antigravity",
+            pid=99998,
+            pid_start=1111,
+            boot_id=boot_id,
+            live_state="stopped",
+        )
+        # 5. Stopped/gone + prior reply_error + open passed prompt -> advisories == []
+        _seed_session(
+            store,
+            "agy-gone-open-after-err",
+            engine="antigravity",
+            pid=99997,
+            pid_start=1111,
+            boot_id=boot_id,
+            live_state="stopped",
+        )
+
+        with store.write("state") as tx:
+            for sid in (
+                "agy-open-after-err",
+                "agy-unc-after-err",
+                "agy-idle-err",
+                "agy-gone-err",
+                "agy-gone-open-after-err",
+            ):
+                m_err, _ = state_messages.insert_message(
+                    tx, key=f"err-{sid}", kind="steer", sender="ses_oc_disp", to=sid, body="fail", delivery="steer"
+                )
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = ?, generation = 1, passed_seq = 1, "
+                    "replied_at = 1000.0, reply_error = 'boom timeout' WHERE id = ?",
+                    (sid, m_err["id"]),
+                )
+            for sid in ("agy-open-after-err", "agy-gone-open-after-err"):
+                m_open, _ = state_messages.insert_message(
+                    tx, key=f"open-{sid}", kind="steer", sender="ses_oc_disp", to=sid, body="next", delivery="steer"
+                )
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = ?, generation = 1, passed_seq = 2, "
+                    "replied_at = NULL WHERE id = ?",
+                    (sid, m_open["id"]),
+                )
+            m_unc, _ = state_messages.insert_message(
+                tx, key="unc-after-err", kind="steer", sender="ses_oc_disp", to="agy-unc-after-err", body="u", delivery="steer"
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'not known', passed_to = 'agy-unc-after-err', generation = 1, "
+                "marked_at = 1010.0 WHERE id = ?",
+                (m_unc["id"],),
+            )
+
+        room = Room.over(store)
+
+        # OpenCode running -> no advisory, no type='idle' call, holder_state.last_turn_outcome is None and idle_since is None.
+        monkeypatch.setattr("engine.room._read_opencode_active", lambda: {"ses_oc_disp"})
+        idle_calls.clear()
+        d_oc_run = room.recipient_disposition("ses_oc_disp", live=True)["data"]
+        assert d_oc_run["advisories"] == []
+        assert d_oc_run["holder_state"]["last_turn_outcome"] is None
+        assert d_oc_run["holder_state"]["idle_since"] is None
+        assert idle_calls == []
+
+        # OpenCode not known -> no advisory, no type='idle' call, holder_state.last_turn_outcome is not_known.
+        monkeypatch.setattr("engine.room._read_opencode_active", lambda: None)
+        idle_calls.clear()
+        d_oc_nk = room.recipient_disposition("ses_oc_disp", live=True)["data"]
+        assert d_oc_nk["advisories"] == []
+        assert d_oc_nk["holder_state"]["last_turn_outcome"]["state"] == "not_known"
+        assert d_oc_nk["holder_state"]["idle_since"] is None
+        assert idle_calls == []
+
+        # OpenCode idle -> preserves last_turn_failed advisory.
+        monkeypatch.setattr("engine.room._read_opencode_active", lambda: set())
+        idle_calls.clear()
+        d_oc_idle = room.recipient_disposition("ses_oc_disp", live=True)["data"]
+        assert d_oc_idle["advisories"] == ["last_turn_failed"]
+        assert d_oc_idle["holder_state"]["last_turn_outcome"]["outcome"] == "failed"
+        assert idle_calls == ["ses_oc_disp"]
+
+        # Neon unified projection across BOTH live=True and live=False!
+        for live_flag in (True, False):
+            assert room.recipient_disposition("agy-open-after-err", live=live_flag)["data"]["advisories"] == [], f"live={live_flag}"
+            assert room.recipient_disposition("agy-unc-after-err", live=live_flag)["data"]["advisories"] == [], f"live={live_flag}"
+            assert room.recipient_disposition("agy-idle-err", live=live_flag)["data"]["advisories"] == ["last_turn_failed"], f"live={live_flag}"
+            assert room.recipient_disposition("agy-gone-err", live=live_flag)["data"]["advisories"] == ["last_turn_failed"], f"live={live_flag}"
+            assert room.recipient_disposition("agy-gone-open-after-err", live=live_flag)["data"]["advisories"] == [], f"live={live_flag}"
+    finally:
+        store.close()

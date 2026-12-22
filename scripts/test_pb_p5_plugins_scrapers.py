@@ -35,19 +35,55 @@ import { registerHooks } from "node:module";
 
 const effectSource = `
 class FiberInterrupted extends Error { constructor() { super("interrupted"); this.name = "FiberInterrupted"; } }
+export const Cause = {
+  fail: (error) => ({ _tag: "Fail", error }),
+  interrupt: () => ({ _tag: "Interrupt" }),
+  hasInterruptsOnly: (cause) => cause?._tag === "Interrupt",
+  squash: (cause) => cause?._tag === "Fail" ? cause.error : cause,
+  pretty: (cause) => String(cause?._tag === "Fail" ? (cause.error?.message ?? cause.error) : cause),
+};
+export const Exit = {
+  succeed: (value) => ({ _tag: "Success", value }),
+  fail: (cause) => ({ _tag: "Failure", cause }),
+  isSuccess: (exit) => exit?._tag === "Success",
+  isFailure: (exit) => exit?._tag === "Failure",
+};
 function make(run) { return { _eff: true, run, pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this); }, *[Symbol.iterator]() { return yield this; } }; }
 export const Effect = {
   void: make(() => Promise.resolve(undefined)),
   sync: (fn) => make(() => Promise.resolve().then(fn)),
   succeed: (v) => make(() => Promise.resolve(v)),
   fail: (e) => make(() => Promise.reject(e)),
+  failCause: (cause) => make(() => Promise.reject(Cause.hasInterruptsOnly(cause) ? new FiberInterrupted() : Cause.squash(cause))),
   promise: (fn) => make(() => Promise.resolve().then(fn)),
   tryPromise: ({ try: fn, catch: onErr }) => make((rt) => Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e))),
+  context: () => make((rt) => Promise.resolve(rt.context ?? {})),
+  updateContext: (fn) => (eff) => make((rt) => eff.run({ ...rt, context: fn(rt.context ?? {}) })),
+  logError: () => make(() => Promise.resolve(undefined)),
   map: (fn) => (eff) => make(async (rt) => fn(await eff.run(rt))),
   catch: (fn) => (eff) => make(async (rt) => {
     try { return await eff.run(rt); } catch (err) {
       if (err instanceof FiberInterrupted) throw err;
       return await fn(err).run(rt);
+    }
+  }),
+  catchCause: (fn) => (eff) => make(async (rt) => {
+    try { return await eff.run(rt); } catch (err) {
+      const cause = err instanceof FiberInterrupted ? Cause.interrupt() : Cause.fail(err);
+      return await fn(cause).run(rt);
+    }
+  }),
+  onExit: (fn) => (eff) => make(async (rt) => {
+    try {
+      const val = await eff.run(rt);
+      const c = fn(Exit.succeed(val));
+      if (c && c._eff) await c.run({ ...rt, signal: new AbortController().signal, uninterruptible: true });
+      return val;
+    } catch (err) {
+      const cause = err instanceof FiberInterrupted ? Cause.interrupt() : Cause.fail(err);
+      const c = fn(Exit.fail(cause));
+      if (c && c._eff) await c.run({ ...rt, signal: new AbortController().signal, uninterruptible: true });
+      throw err;
     }
   }),
   uninterruptible: (eff) => make((rt) => eff.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })),
@@ -323,9 +359,12 @@ def test_at_pb12_companion_schema_fail_closed_and_expected_plugins(tmp_path):
         + "    }),\n"
         + "  },\n"
         + "};\n"
-        + "await Effect.runPromise(Effect.scoped(Bundle.effect(ctx)));\n"
-        + "const st = await Effect.runPromise(statusHandler());\n"
-        + "console.log(JSON.stringify(st.plugins));\n"
+        + "let stInScope = null;\n"
+        + "await Effect.runPromise(Effect.scoped(Effect.gen(function* () {\n"
+        + "  yield* Bundle.effect(ctx);\n"
+        + "  stInScope = yield* statusHandler();\n"
+        + "})));\n"
+        + "console.log(JSON.stringify({ plugins: stInScope.plugins, plugin_dir: stInScope.plugin_dir, has_tfo: 'turn_failure_observer' in stInScope, turn_failure_observer: stInScope.turn_failure_observer }));\n"
     )
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", js_bundle],
@@ -338,11 +377,17 @@ def test_at_pb12_companion_schema_fail_closed_and_expected_plugins(tmp_path):
         check=False,
     )
     assert proc.returncode == 0, f"plugins/index.ts bundle load failed: {proc.stderr}\n{proc.stdout}"
-    loaded_ids = json.loads(proc.stdout.strip())
+    payload = json.loads(proc.stdout.strip())
+    loaded_ids = payload["plugins"]
     assert len(loaded_ids) == len(opencode_server.COMPANION_EXPECTED_PLUGIN_IDS)
     assert set(loaded_ids) == set(opencode_server.COMPANION_EXPECTED_PLUGIN_IDS)
     assert "opencode-companion.billing-identity" not in loaded_ids
     assert "opencode-companion.retired-conductor-guard" not in loaded_ids
+    assert payload["has_tfo"] is True, f"SOURCE_RPC status missing turn_failure_observer: {payload!r}"
+    tfo = payload["turn_failure_observer"]
+    assert isinstance(tfo, dict)
+    assert set(tfo.keys()) == {"state", "plugin_dir", "owner_count", "last_error"}
+    assert tfo["plugin_dir"] == payload["plugin_dir"]
 
 
 def test_at_pb12_plugins_and_python_readers_cutover_and_readable_prose_boundary(tmp_path):

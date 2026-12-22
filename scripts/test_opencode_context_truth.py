@@ -1017,3 +1017,170 @@ def test_all_six_direct_opencode_routes_in_ask_and_steer_upgrade_via_live_room_s
         assert any("not known" in m and "opencode down" in m for m in msgs_out), msgs_out
     finally:
         store.close()
+
+
+# ------------------------------------------------------------------ 5. Turn-gated last_turn_outcome & idle_since ([ap:3DT500] rev 2)
+
+
+def test_room_session_opencode_running_and_not_known_gate_outcome_and_idle_since(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenCode UP-04 gating ([ap:3DT500] rev 2):
+    - turn=='running' -> last_turn_outcome is None, idle_since is None, live_context measured, type='idle' not called.
+    - turn=='not known' -> idle_since is None, last_turn_outcome['state']=='not_known', type='idle' not called, preserves asst_err.
+    - turn=='idle' -> newest SessionMessage.Idle and idle_since preserved unchanged."""
+    store = _make_full_store()
+    try:
+        sid = "ses_3dt500_oc"
+        _seed_session(store, sid, engine="opencode", role="worker")
+        asst_msgs = [
+            _valid_asst(
+                "msg_run_step",
+                completed_ms=1_797_904_500_000,
+                provider_id="xai",
+                model_id="grok-4.7",
+                inp=5_000,
+                cread=100_000,
+                cwrite=500,
+            )
+        ]
+        old_failed_idle = [
+            {
+                "id": "msg_old_idle_fail",
+                "type": "idle",
+                "time": {"created": 1_797_900_000_000},
+                "outcome": "failed",
+                "error": {"type": "provider.timeout", "message": "75 minutes ago", "status": 504},
+            }
+        ]
+        recent_calls: list[tuple[str, int, str | None]] = []
+        fail_asst = {"on": False}
+
+        def fake_recent(session_id: str, *, n: int = 20, type: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
+            recent_calls.append((session_id, n, type))
+            if type == "assistant":
+                if fail_asst["on"]:
+                    raise RuntimeError("assistant read down")
+                return list(asst_msgs[:n])
+            if type == "idle":
+                return list(old_failed_idle[:n])
+            raise AssertionError(f"unexpected type={type!r}")
+
+        monkeypatch.setattr(oc_client, "oc_recent_messages", fake_recent)
+        monkeypatch.setattr(
+            oc_client,
+            "oc_models",
+            lambda *, directory: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000}}],
+        )
+        room = Room.over(store)
+
+        # (1) turn == 'running': suppresses stale idle(failed) & idle_since, skips type='idle', preserves live_context & tokens.
+        monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: {sid})
+        recent_calls.clear()
+        run_data = room.session(sid, live=True)["data"]
+        assert run_data["turn"] == "running"
+        assert run_data["last_turn_outcome"] is None
+        assert run_data["idle_since"] is None
+        assert run_data["live_context"]["state"] == "measured"
+        assert run_data["live_context"]["tokens"] == 105_500
+        assert run_data["tokens"] is not None
+        assert recent_calls == [(sid, 10, "assistant")], f"type='idle' must not be requested while running: {recent_calls}"
+
+        # (2) turn == 'not known' (UP-04 unavailable): idle_since is None, last_turn_outcome is not_known, skips type='idle'.
+        monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: None)
+        recent_calls.clear()
+        nk_data = room.session(sid, live=True)["data"]
+        assert nk_data["turn"] == "not known"
+        assert nk_data["idle_since"] is None
+        assert nk_data["live_context"]["state"] == "measured"
+        assert nk_data["last_turn_outcome"]["state"] == "not_known"
+        assert nk_data["last_turn_outcome"]["source"] == "opencode_live"
+        assert nk_data["last_turn_outcome"]["outcome"] is None
+        assert recent_calls == [(sid, 10, "assistant")]
+
+        # (2b) turn == 'not known' AND oc_recent_messages(type='assistant') fails -> preserves asst_err in reason.
+        fail_asst["on"] = True
+        recent_calls.clear()
+        nk_err_data = room.session(sid, live=True)["data"]
+        assert nk_err_data["turn"] == "not known"
+        assert nk_err_data["idle_since"] is None
+        assert nk_err_data["last_turn_outcome"]["state"] == "not_known"
+        assert "assistant read down" in (nk_err_data["last_turn_outcome"]["reason"] or "")
+        assert recent_calls == [(sid, 10, "assistant")]
+        fail_asst["on"] = False
+
+        # (3) turn == 'idle': preserves newest SessionMessage.Idle and idle_since unchanged.
+        monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
+        recent_calls.clear()
+        idle_data = room.session(sid, live=True)["data"]
+        assert idle_data["turn"] == "idle"
+        assert idle_data["idle_since"] == 1_797_904_500.0
+        assert idle_data["last_turn_outcome"]["state"] == "observed"
+        assert idle_data["last_turn_outcome"]["outcome"] == "failed"
+        assert idle_data["last_turn_outcome"]["id"] == "msg_old_idle_fail"
+        assert recent_calls == [(sid, 10, "assistant"), (sid, 1, "idle")]
+    finally:
+        store.close()
+
+
+def test_room_session_neon_turn_gates_last_turn_outcome_across_prompt_open_not_known_and_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neon Room._neon_turn gating ([ap:3DT500] rev 2):
+    - prompt open -> last_turn_outcome is None
+    - alive + uncertain passing/not known -> last_turn_outcome['state'] == 'not_known' (source='neon_live')
+    - no prompt open -> preserves newest reply_error outcome
+    - stopped/gone without open passed -> preserves post-crash reply_error outcome
+    - stopped/gone with open passed -> last_turn_outcome is None."""
+    store = _make_full_store()
+    try:
+        proc_map = {"agy-open": "alive", "agy-unc": "alive", "agy-idle": "alive", "agy-dead-clean": "gone", "agy-dead-open": "gone"}
+        monkeypatch.setattr(room_mod, "read_process", lambda pid, _start, _boot: proc_map[pid])
+        for name, fake_pid in (("agy-open", "agy-open"), ("agy-unc", "agy-unc"), ("agy-idle", "agy-idle"), ("agy-dead-clean", "agy-dead-clean"), ("agy-dead-open", "agy-dead-open")):
+            _seed_session(store, name, engine="antigravity", role="worker", generation=1, pid=fake_pid, pid_start=1)  # type: ignore[arg-type]
+
+        # Seed prior failed reply on all 5.
+        for name in proc_map:
+            _seed_message(
+                store,
+                key=f"k-fail-{name}",
+                to=name,
+                passed_to=name,
+                generation=1,
+                state="passed",
+                replied_at=1000.0,
+                reply_error="prior turn failed",
+            )
+        # Open passed prompt on agy-open and agy-dead-open.
+        _seed_message(store, key="k-open-1", to="agy-open", passed_to="agy-open", generation=1, state="passed", replied_at=None)
+        _seed_message(store, key="k-open-2", to="agy-dead-open", passed_to="agy-dead-open", generation=1, state="passed", replied_at=None)
+        # Uncertain not known prompt on agy-unc.
+        _seed_message(store, key="k-unc-1", to="agy-unc", passed_to="agy-unc", generation=1, state="not known", replied_at=None)
+
+        room = Room.over(store)
+
+        d_open = room.session("agy-open", live=True)["data"]
+        assert d_open["turn"] == "prompt open"
+        assert d_open["last_turn_outcome"] is None
+
+        d_unc = room.session("agy-unc", live=True)["data"]
+        assert d_unc["turn"] == "not known"
+        assert d_unc["last_turn_outcome"]["state"] == "not_known"
+        assert d_unc["last_turn_outcome"]["source"] == "neon_live"
+        assert d_unc["last_turn_outcome"]["outcome"] is None
+
+        d_idle = room.session("agy-idle", live=True)["data"]
+        assert d_idle["turn"] == "no prompt open"
+        assert d_idle["last_turn_outcome"]["state"] == "observed"
+        assert d_idle["last_turn_outcome"]["outcome"] == "failed"
+
+        d_dead_clean = room.session("agy-dead-clean", live=True)["data"]
+        assert d_dead_clean["turn"] == "not known"
+        assert d_dead_clean["last_turn_outcome"]["state"] == "observed"
+        assert d_dead_clean["last_turn_outcome"]["outcome"] == "failed"
+
+        d_dead_open = room.session("agy-dead-open", live=True)["data"]
+        assert d_dead_open["turn"] == "not known"
+        assert d_dead_open["last_turn_outcome"] is None
+    finally:
+        store.close()

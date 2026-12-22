@@ -1151,5 +1151,415 @@ def test_unmocked_checkout_local_restart_check_loads_real_opencode_plugins(tmp_p
     assert not (wt / '.published-source.json').exists()
 
 
+def test_real_opencode_turn_failure_observer_survives_held_location_reload_and_logs_errors(tmp_path):
+    """Real OpenCode v2.6.6 proof ([ap:3DT500]): holding locA across POST /api/location/reload then
+    releasing locA runs Scope.close detach() in locA's closing fiber Context; verifies non-locA
+    session.execution.failed events still deliver after real handoff, source/status reports
+    turn_failure_observer.state === 'observing' and plugin_dir === plugin_dir, and bridge
+    Effect.logError lands in OpenCode's server log."""
+    import secrets
+    import shutil
+    import signal
+    from urllib.parse import quote
+
+    binary = s.BINARY
+    if not binary.is_file():
+        pytest.skip(f"OpenCode binary not installed at {binary}")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    snap_root = tmp_path / "snap"
+    shutil.copytree(repo_root / "plugins", snap_root / "plugins")
+    shutil.copytree(repo_root / "config", snap_root / "config")
+    fake_checkout = tmp_path / "fake-checkout"
+    (fake_checkout / "scripts").mkdir(parents=True)
+    calls_log = tmp_path / "bridge-calls.jsonl"
+    fail_sentinel = tmp_path / "fail-bridge"
+    oc_sh_py = fake_checkout / "scripts" / "oc_stub.py"
+    oc_sh_py.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "raw = sys.stdin.read()\n"
+        "rec = {\n"
+        "    'args': sys.argv[1:],\n"
+        "    'opencode_session_id': os.environ.get('OPENCODE_SESSION_ID'),\n"
+        "    'payload': json.loads(raw) if raw.strip() else None,\n"
+        "}\n"
+        f"with Path({json.dumps(str(calls_log))}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(rec) + '\\n')\n"
+        f"if Path({json.dumps(str(fail_sentinel))}).exists():\n"
+        "    sys.stderr.write('synthetic-bridge-stderr-3dt500\\n')\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'ok': True, 'data': {'emitted': True}}))\n",
+        encoding="utf-8",
+    )
+    oc_sh_stub = fake_checkout / "scripts" / "oc.sh"
+    oc_sh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f"exec {json.dumps(sys.executable)} {json.dumps(str(oc_sh_py.resolve()))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    oc_sh_stub.chmod(0o755)
+    (snap_root / ".published-source.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "repository": "opencode-companion",
+                "remote": "origin",
+                "branch": "main",
+                "commit": "c" * 40,
+                "tree": "d" * 40,
+                "root": str(snap_root.resolve()),
+                "checkout": str(fake_checkout.resolve()),
+                "mode": "published",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    held_marker = tmp_path / "held-locA"
+    closed_marker = tmp_path / "closed-locA"
+    helper_dir = tmp_path / "hold-helper-plugin"
+    helper_dir.mkdir()
+    (helper_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "test-hold-3dt500",
+                "private": True,
+                "type": "module",
+                "exports": {"./server": "./index.ts", ".": "./index.ts"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (helper_dir / "index.ts").write_text(
+        "import { writeFileSync } from 'node:fs'\n"
+        "import { Effect } from 'effect'\n"
+        "const HOLD_KEY = Symbol.for('opencode-companion.test.3dt500.hold')\n"
+        "const HOLD_RPC = {\n"
+        "  id: 'test.hold3dt500',\n"
+        "  methods: {\n"
+        "    block: { input: {}, output: { type: 'object', additionalProperties: true } },\n"
+        "    release: { input: {}, output: { type: 'object', additionalProperties: true } },\n"
+        "  },\n"
+        "  events: {},\n"
+        "} as const\n"
+        "export default {\n"
+        "  id: 'test.hold3dt500.plugin',\n"
+        "  effect(ctx: any) {\n"
+        "    return Effect.gen(function* () {\n"
+        "      let heldHere = false\n"
+        "      yield* Effect.addFinalizer(() => Effect.sync(() => {\n"
+        f"        if (heldHere) writeFileSync({json.dumps(str(closed_marker))}, 'closed\\n', 'utf8')\n"
+        "      }))\n"
+        "      yield* ctx.rpc.register(HOLD_RPC, {\n"
+        "        block: () => Effect.uninterruptible(Effect.callback((resume) => {\n"
+        "          heldHere = true\n"
+        "          const g = globalThis as any\n"
+        "          g[HOLD_KEY] = () => resume(Effect.succeed({ released: true }))\n"
+        f"          writeFileSync({json.dumps(str(held_marker))}, 'held\\n', 'utf8')\n"
+        "        })),\n"
+        "        release: () => Effect.sync(() => {\n"
+        "          const g = globalThis as any\n"
+        "          const fn = g[HOLD_KEY]\n"
+        "          g[HOLD_KEY] = null\n"
+        "          if (typeof fn === 'function') fn()\n"
+        "          return { released: Boolean(fn) }\n"
+        "        }),\n"
+        "      })\n"
+        "    })\n"
+        "  },\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    mock_hits: list[str] = []
+
+    class _Fail400Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            mock_hits.append(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            body = json.dumps(
+                {"error": {"message": "synthetic_local_400_3dt500", "type": "invalid_request_error"}}
+            ).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    mock_http = ThreadingHTTPServer(("127.0.0.1", 0), _Fail400Handler)
+    mock_port = mock_http.server_address[1]
+    mock_thread = threading.Thread(target=mock_http.serve_forever, daemon=True)
+    mock_thread.start()
+
+    loc_a = tmp_path / "locA"
+    loc_b = tmp_path / "locB"
+    loc_a.mkdir()
+    loc_b.mkdir()
+    staged_plugin_dir = (snap_root / "plugins").resolve()
+    cfg_root = tmp_path / "oc-srv"
+    oc_cfg = cfg_root / "config" / "opencode"
+    oc_cfg.mkdir(parents=True)
+    fake_home = cfg_root / "home"
+    fake_home.mkdir(parents=True)
+    (oc_cfg / "opencode.json").write_text(
+        json.dumps(
+            {
+                "plugins": [str(staged_plugin_dir), str(helper_dir.resolve())],
+                "providers": {
+                    "openai": {
+                        "settings": {
+                            "baseURL": f"http://127.0.0.1:{mock_port}/v1",
+                        },
+                        "models": {
+                            "gpt-6.1-sol": {
+                                "name": "GPT-6.1 Sol Test",
+                                "modelID": "gpt-6.1-sol",
+                                "package": "@opencode/ai/providers/openai/responses",
+                                "limit": {"context": 872000, "input": 872000, "output": 128000},
+                                "cost": [],
+                            }
+                        },
+                    }
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    password = secrets.token_urlsafe(24)
+    env = dict(
+        os.environ,
+        HOME=str(fake_home),
+        XDG_CONFIG_HOME=str(cfg_root / "config"),
+        XDG_DATA_HOME=str(cfg_root / "data"),
+        XDG_STATE_HOME=str(cfg_root / "state"),
+        OPENCODE_PASSWORD=password,
+    )
+    env.pop("OPENCODE_SERVER_PASSWORD", None)
+    log_path = cfg_root / "server.log"
+    with log_path.open("wb") as out:
+        proc = subprocess.Popen(
+            [str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port), "--print-logs", "--log-level", "warn"],
+            cwd=str(cfg_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    base = f"http://127.0.0.1:{port}"
+
+    def _loc_query(path: str, directory: Path) -> str:
+        sep = "&" if "?" in path else "?"
+        return f"{path}{sep}location[directory]={quote(str(directory.resolve()), safe='')}"
+
+    def _http_post_any(path: str, payload: dict | None = None, *, timeout: float = 15.0):
+        import base64
+        import urllib.request
+
+        auth = base64.b64encode(f"opencode:{password}".encode()).decode()
+        raw = json.dumps({} if payload is None else payload).encode("utf-8")
+        req = urllib.request.Request(
+            base + path,
+            data=raw,
+            method="POST",
+            headers={
+                "Authorization": f"Basic {auth}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                text = resp.read().decode("utf-8", errors="replace").strip()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace").strip()[:2000]
+            raise RuntimeError(f"POST {path} -> HTTP {e.code}: {body or e.reason}") from e
+        if not text:
+            return None
+        data = json.loads(text)
+        if isinstance(data, dict) and "output" in data:
+            return data["output"]
+        if isinstance(data, dict) and "data" in data:
+            return data["data"]
+        return data
+
+    def _read_calls() -> list[dict]:
+        if not calls_log.exists():
+            return []
+        return [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    try:
+        deadline = time.monotonic() + 45.0
+        while True:
+            if proc.poll() is not None:
+                pytest.fail(f"throwaway OpenCode exited {proc.returncode}: {log_path.read_text(errors='replace')[-2000:]}")
+            try:
+                if s.http_get(base, "/api/info", password, timeout=2.0).get("version"):
+                    break
+            except (OSError, ValueError, RuntimeError):
+                pass
+            if time.monotonic() >= deadline:
+                pytest.fail(f"throwaway OpenCode never answered /api/info: {log_path.read_text(errors='replace')[-2000:]}")
+            time.sleep(0.25)
+
+        # Register dummy local OpenAI API key pointing solely at our local mock_http 400 server.
+        _http_post_any(
+            "/api/credential",
+            {
+                "integrationID": "openai",
+                "label": "local-test",
+                "value": {"type": "key", "key": "sk-local-test-3dt500"},
+                "activate": True,
+            },
+            timeout=10.0,
+        )
+
+        # 1. Boot locA and wait until plugins finish loading on locA.
+        s.http_get(base, _loc_query("/api/agent", loc_a), password, timeout=60.0)
+        wait_loc_a = time.monotonic() + 15.0
+        while True:
+            try:
+                _http_post_any(_loc_query("/api/rpc/opencode-companion.source/status", loc_a), {"input": {}}, timeout=5.0)
+                break
+            except RuntimeError as exc:
+                if "RPC is unavailable" in str(exc) and time.monotonic() < wait_loc_a:
+                    time.sleep(0.2)
+                    continue
+                raise
+
+        # 2. Hold locA in-flight via test.hold3dt500/block.
+        hold_err: list[BaseException] = []
+
+        def _hold_loc_a():
+            try:
+                _http_post_any(_loc_query("/api/rpc/test.hold3dt500/block", loc_a), {"input": {}}, timeout=30.0)
+            except BaseException as exc:  # noqa: BLE001
+                hold_err.append(exc)
+
+        hold_thread = threading.Thread(target=_hold_loc_a, daemon=True)
+        hold_thread.start()
+        wait_hold = time.monotonic() + 15.0
+        while not held_marker.exists():
+            if hold_err:
+                pytest.fail(f"hold RPC failed: {hold_err[0]} | log: {log_path.read_text(errors='replace')[-2000:]}")
+            if time.monotonic() >= wait_hold:
+                pytest.fail(f"locA hold marker never appeared | log: {log_path.read_text(errors='replace')[-2000:]}")
+            time.sleep(0.05)
+
+        # 3. Reload locations while locA is held, boot locB, verify locA is STILL held, then release locA
+        # so real Scope.close runs detach() in locA's Context AFTER locB has attached.
+        _http_post_any("/api/location/reload", {}, timeout=30.0)
+        s.http_get(base, _loc_query("/api/agent", loc_b), password, timeout=60.0)
+        wait_loc_b = time.monotonic() + 15.0
+        while True:
+            try:
+                _http_post_any(_loc_query("/api/rpc/opencode-companion.source/status", loc_b), {"input": {}}, timeout=5.0)
+                break
+            except RuntimeError as exc:
+                if "RPC is unavailable" in str(exc) and time.monotonic() < wait_loc_b:
+                    time.sleep(0.2)
+                    continue
+                raise
+        assert not closed_marker.exists(), "locA closed before locB finished attaching (not an overlapping reload)"
+        rel = _http_post_any(_loc_query("/api/rpc/test.hold3dt500/release", loc_b), {"input": {}}, timeout=15.0)
+        assert isinstance(rel, dict) and rel.get("released") is True, f"unexpected release reply: {rel!r}"
+        hold_thread.join(timeout=15.0)
+        assert not hold_thread.is_alive(), "locA hold RPC did not release cleanly"
+        wait_close = time.monotonic() + 10.0
+        while not closed_marker.exists() and time.monotonic() < wait_close:
+            time.sleep(0.05)
+        assert closed_marker.exists(), "locA Scope.close finalizer did not run after release"
+
+        # 4. Trigger a REAL session.execution.failed in locB with bridge failing -> must still deliver after locA Scope.close handoff,
+        # log via Effect.logError into OpenCode's server log, stay state === "observing", and record last_error.kind === "bridge".
+        fail_sentinel.write_text("fail\n", encoding="utf-8")
+        sess = _http_post_any(
+            "/api/session",
+            {
+                "title": "3dt500-locB-proof",
+                "location": {"directory": str(loc_b.resolve())},
+                "model": {"providerID": "openai", "id": "gpt-6.1-sol"},
+            },
+            timeout=15.0,
+        )
+        sid = sess["id"]
+        _http_post_any(f"/api/session/{sid}/prompt", {"text": "trigger failure 1"}, timeout=15.0)
+
+        wait_hit = time.monotonic() + 20.0
+        while len(mock_hits) < 1 and time.monotonic() < wait_hit:
+            time.sleep(0.05)
+        assert len(mock_hits) >= 1, (
+            f"locB prompt never reached local mock provider: {log_path.read_text(errors='replace')[-2500:]}"
+        )
+
+        wait_ev1 = time.monotonic() + 8.0
+        while len(_read_calls()) < 1 and time.monotonic() < wait_ev1:
+            time.sleep(0.1)
+        calls = _read_calls()
+        assert len(calls) >= 1, (
+            f"locB session.execution.failed dropped after locA Scope.close handoff "
+            f"(mock_hits={len(mock_hits)})! log tail: {log_path.read_text(errors='replace')[-2500:]}"
+        )
+        assert calls[0]["opencode_session_id"] == sid
+        assert calls[0]["payload"]["session_id"] == sid
+        assert calls[0]["args"][-3:] == ["room", "report-turn-failure", "--json"]
+
+        wait_log = time.monotonic() + 10.0
+        log_text = ""
+        while time.monotonic() < wait_log:
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            if "turn-failure-notice: bridge failed" in log_text and "synthetic-bridge-stderr-3dt500" in log_text:
+                break
+            time.sleep(0.1)
+        assert "turn-failure-notice: bridge failed" in log_text, f"Effect.logError missing from server log: {log_text[-2500:]}"
+        assert "synthetic-bridge-stderr-3dt500" in log_text
+
+        # Verify source/status reports turn_failure_observer observing with matching plugin_dir and bridge last_error.
+        rpc2 = _http_post_any(_loc_query("/api/rpc/opencode-companion.source/status", loc_b), {"input": {}}, timeout=10.0)
+        tfo = rpc2.get("turn_failure_observer") if isinstance(rpc2, dict) else None
+        assert isinstance(tfo, dict), f"source/status missing turn_failure_observer: {rpc2!r}"
+        assert set(tfo.keys()) == {"state", "plugin_dir", "owner_count", "last_error"}
+        assert tfo["state"] == "observing"
+        assert Path(tfo["plugin_dir"]).resolve() == staged_plugin_dir
+        assert Path(rpc2["plugin_dir"]).resolve() == staged_plugin_dir
+        assert tfo["owner_count"] >= 1
+        assert tfo["last_error"]["kind"] == "bridge"
+        assert "synthetic-bridge-stderr-3dt500" in tfo["last_error"]["message"]
+
+        # 5. Clear failure sentinel and fire a second locB failure -> proves observer continues delivering.
+        fail_sentinel.unlink()
+        _http_post_any(f"/api/session/{sid}/prompt", {"text": "trigger failure 2"}, timeout=15.0)
+        wait_ev2 = time.monotonic() + 20.0
+        while len(_read_calls()) < 2 and time.monotonic() < wait_ev2:
+            time.sleep(0.1)
+        calls2 = _read_calls()
+        assert len(calls2) >= 2, f"second locB failure did not deliver after bridge error: {calls2!r}"
+        assert calls2[1]["payload"]["session_id"] == sid
+    finally:
+        mock_http.shutdown()
+        mock_http.server_close()
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 if __name__ == '__main__':
     unittest.main()

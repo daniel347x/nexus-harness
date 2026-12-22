@@ -158,8 +158,15 @@ def test_throwaway_opencode_loads_directory_package_and_rpc_reports_commit(tmp_p
         assert Path(rpc["plugin_dir"]).resolve() == plugin_dir
         assert set(rpc["plugins"]) == EXPECTED_COMPANION_PLUGIN_IDS
         assert RETIRED_PLUGIN_IDS.isdisjoint(set(rpc["plugins"]))
-        assert len(rpc["plugins"]) == 10
+        assert len(rpc["plugins"]) == len(EXPECTED_COMPANION_PLUGIN_IDS)
         assert isinstance(rpc["pid"], int) and rpc["pid"] > 0
+        tfo = rpc.get("turn_failure_observer")
+        assert isinstance(tfo, dict), f"missing turn_failure_observer on source/status: {rpc!r}"
+        assert set(tfo.keys()) == {"state", "plugin_dir", "owner_count", "last_error"}
+        assert tfo["state"] == "observing"
+        assert Path(tfo["plugin_dir"]).resolve() == plugin_dir
+        assert tfo["owner_count"] >= 1
+        assert tfo["last_error"] is None
     finally:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -183,19 +190,55 @@ import {{ registerHooks }} from "node:module"
 // Minimal test-only Effect 4.1.0 & @opencode/plugin runtime harness (shadows no repo module).
 const effectSource = `
 class FiberInterrupted extends Error {{ constructor() {{ super("interrupted"); this.name = "FiberInterrupted" }} }}
+export const Cause = {{
+  fail: (error) => ({{ _tag: "Fail", error }}),
+  interrupt: () => ({{ _tag: "Interrupt" }}),
+  hasInterruptsOnly: (cause) => cause?._tag === "Interrupt",
+  squash: (cause) => cause?._tag === "Fail" ? cause.error : cause,
+  pretty: (cause) => String(cause?._tag === "Fail" ? (cause.error?.message ?? cause.error) : cause),
+}}
+export const Exit = {{
+  succeed: (value) => ({{ _tag: "Success", value }}),
+  fail: (cause) => ({{ _tag: "Failure", cause }}),
+  isSuccess: (exit) => exit?._tag === "Success",
+  isFailure: (exit) => exit?._tag === "Failure",
+}}
 function make(run) {{ return {{ _eff: true, run, pipe(...fns) {{ return fns.reduce((acc, fn) => fn(acc), this) }}, *[Symbol.iterator]() {{ return yield this }} }} }}
 export const Effect = {{
   void: make(() => Promise.resolve(undefined)),
   sync: (fn) => make(() => Promise.resolve().then(fn)),
   succeed: (v) => make(() => Promise.resolve(v)),
   fail: (e) => make(() => Promise.reject(e)),
+  failCause: (cause) => make(() => Promise.reject(Cause.hasInterruptsOnly(cause) ? new FiberInterrupted() : Cause.squash(cause))),
   promise: (fn) => make(() => Promise.resolve().then(fn)),
   tryPromise: ({{ try: fn, catch: onErr }}) => make((rt) => Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e))),
+  context: () => make((rt) => Promise.resolve(rt.context ?? {{}})),
+  updateContext: (fn) => (eff) => make((rt) => eff.run({{ ...rt, context: fn(rt.context ?? {{}}) }})),
+  logError: () => make(() => Promise.resolve(undefined)),
   map: (fn) => (eff) => make(async (rt) => fn(await eff.run(rt))),
   catch: (fn) => (eff) => make(async (rt) => {{
     try {{ return await eff.run(rt) }} catch (err) {{
       if (err instanceof FiberInterrupted) throw err
       return await fn(err).run(rt)
+    }}
+  }}),
+  catchCause: (fn) => (eff) => make(async (rt) => {{
+    try {{ return await eff.run(rt) }} catch (err) {{
+      const cause = err instanceof FiberInterrupted ? Cause.interrupt() : Cause.fail(err)
+      return await fn(cause).run(rt)
+    }}
+  }}),
+  onExit: (fn) => (eff) => make(async (rt) => {{
+    try {{
+      const val = await eff.run(rt)
+      const c = fn(Exit.succeed(val))
+      if (c && c._eff) await c.run({{ ...rt, signal: new AbortController().signal, uninterruptible: true }})
+      return val
+    }} catch (err) {{
+      const cause = err instanceof FiberInterrupted ? Cause.interrupt() : Cause.fail(err)
+      const c = fn(Exit.fail(cause))
+      if (c && c._eff) await c.run({{ ...rt, signal: new AbortController().signal, uninterruptible: true }})
+      throw err
     }}
   }}),
   uninterruptible: (eff) => make((rt) => eff.run({{ ...rt, signal: new AbortController().signal, uninterruptible: true }})),
@@ -368,12 +411,17 @@ assert.equal(rpcRegistered, false, "SOURCE_RPC must never register on partial bu
 
 // 1b. Happy path: all 11 plugins (Effect-native guards + turn-failure-notice + Promise children via fromPromise) register cleanly.
 let happyRpcRegistered = false
+let happyStatusHandler = null
+let happyStatusInsideScope = null
 let happyToolHooks = 0
 const happyCtx = {{
   ...fakeCtx,
   rpc: {{
-    register: (def) => Effect.sync(() => {{
-      if (def.id === SOURCE_RPC.id) happyRpcRegistered = true
+    register: (def, impl) => Effect.sync(() => {{
+      if (def.id === SOURCE_RPC.id) {{
+        happyRpcRegistered = true
+        happyStatusHandler = impl?.status ?? null
+      }}
       return {{ events: {{ emit: async () => {{}} }}, dispose: Effect.void }}
     }}),
   }},
@@ -382,9 +430,15 @@ const happyCtx = {{
     transform: () => Effect.succeed({{ dispose: Effect.void }}),
   }},
 }}
-await Effect.runPromise(Effect.scoped(Bundle.effect(happyCtx)))
+await Effect.runPromise(Effect.scoped(Effect.gen(function* () {{
+  yield* Bundle.effect(happyCtx)
+  if (happyStatusHandler) happyStatusInsideScope = yield* happyStatusHandler()
+}})))
 assert.equal(happyRpcRegistered, true, "SOURCE_RPC must register when all 11 children succeed")
 assert.ok(happyToolHooks >= 5, "all tool-hooking plugins (Effect-native and Promise-adapted) must register")
+assert.ok(happyStatusInsideScope && "turn_failure_observer" in happyStatusInsideScope, "SOURCE_RPC status must expose turn_failure_observer")
+assert.deepEqual(Object.keys(happyStatusInsideScope.turn_failure_observer).sort(), ["last_error", "owner_count", "plugin_dir", "state"])
+assert.equal(happyStatusInsideScope.turn_failure_observer.plugin_dir, happyStatusInsideScope.plugin_dir)
 
 // 2. runScopedJSON: normal JSON success with stdin payload, explicit O21 env forwarding, and visible failures.
 const echoed = await Effect.runPromise(

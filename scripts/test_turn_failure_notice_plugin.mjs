@@ -12,10 +12,48 @@ const SCRIPTS = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(SCRIPTS, "..")
 const OBSERVER_SYM = Symbol.for("opencode-companion.turn-failure-notice.observer")
 
-// Minimal test-only Effect 4 + Stream/Fiber runtime harness (shadows no repository module).
+// Minimal test-only Effect 4 + Cause/Exit/Stream/Fiber/Location-Context runtime harness (shadows no repository module).
 const effectSource = `
 export class FiberInterrupted extends Error {
   constructor() { super("interrupted"); this.name = "FiberInterrupted" }
+}
+class CauseError extends Error {
+  constructor(cause) {
+    super(cause?.message ?? "cause")
+    this._isCauseError = true
+    this.cause = cause
+  }
+}
+export const Cause = {
+  fail: (error) => ({ _tag: "Fail", error }),
+  die: (defect) => ({ _tag: "Die", defect }),
+  interrupt: () => ({ _tag: "Interrupt" }),
+  hasInterruptsOnly: (cause) => cause?._tag === "Interrupt",
+  squash: (cause) => {
+    if (!cause) return undefined
+    if (cause._tag === "Fail") return cause.error
+    if (cause._tag === "Die") return cause.defect
+    if (cause._tag === "Interrupt") return new FiberInterrupted()
+    return cause
+  },
+  pretty: (cause) => {
+    const sq = Cause.squash(cause)
+    return sq instanceof Error ? sq.message : String(sq)
+  },
+}
+export const Exit = {
+  succeed: (value) => ({ _tag: "Success", value }),
+  fail: (cause) => ({ _tag: "Failure", cause }),
+  isSuccess: (exit) => exit?._tag === "Success",
+  isFailure: (exit) => exit?._tag === "Failure",
+}
+function toCause(err, rt) {
+  if (err?._isCauseError) return err.cause
+  if (err instanceof FiberInterrupted || (rt?.signal?.aborted && !rt?.uninterruptible)) return Cause.interrupt()
+  return Cause.fail(err)
+}
+function defaultContext() {
+  return { location: null, loggers: [] }
 }
 function make(run) {
   return {
@@ -30,10 +68,18 @@ export const Effect = {
   sync: (fn) => make(() => Promise.resolve().then(fn)),
   succeed: (v) => make(() => Promise.resolve(v)),
   fail: (e) => make(() => Promise.reject(e)),
+  failCause: (cause) => make(() => Promise.reject(Cause.hasInterruptsOnly(cause) ? new FiberInterrupted() : new CauseError(cause))),
   promise: (fn) => make(() => Promise.resolve().then(fn)),
   tryPromise: ({ try: fn, catch: onErr }) => make((rt) =>
     Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e)),
   ),
+  context: () => make((rt) => Promise.resolve(rt.context ?? defaultContext())),
+  updateContext: (fn) => (eff) => make((rt) => eff.run({ ...rt, context: fn(rt.context ?? defaultContext()) })),
+  logError: (msg, extra) => make((rt) => {
+    const line = extra !== undefined ? \`\${msg} \${JSON.stringify(extra)}\` : String(msg)
+    rt.context?.loggers?.push(line)
+    return Promise.resolve(undefined)
+  }),
   map: (fn) => (eff) => make(async (rt) => fn(await eff.run(rt))),
   flatMap: (fn) => (eff) => make(async (rt) => (await fn(await eff.run(rt))).run(rt)),
   catch: (fn) => (eff) => make(async (rt) => {
@@ -41,6 +87,26 @@ export const Effect = {
       if (err instanceof FiberInterrupted || (rt.signal?.aborted && !rt.uninterruptible)) throw err
       const rec = fn(err)
       return rec && rec._eff ? await rec.run(rt) : rec
+    }
+  }),
+  catchCause: (fn) => (eff) => make(async (rt) => {
+    try { return await eff.run(rt) } catch (err) {
+      const cause = toCause(err, rt)
+      const rec = fn(cause)
+      return rec && rec._eff ? await rec.run(rt) : rec
+    }
+  }),
+  onExit: (fn) => (eff) => make(async (rt) => {
+    try {
+      const val = await eff.run(rt)
+      const cleanup = fn(Exit.succeed(val))
+      if (cleanup && cleanup._eff) await cleanup.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })
+      return val
+    } catch (err) {
+      const cause = toCause(err, rt)
+      const cleanup = fn(Exit.fail(cause))
+      if (cleanup && cleanup._eff) await cleanup.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })
+      throw err
     }
   }),
   uninterruptible: (eff) => make((rt) => eff.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })),
@@ -62,18 +128,31 @@ export const Effect = {
     register(finish)
   })),
   addFinalizer: (fn) => make(async (rt) => {
-    rt.finalizers.push(() => fn().run({ ...rt, signal: new AbortController().signal, finalizers: [], uninterruptible: true }))
+    rt.finalizers.push((closeCtx) => fn().run({
+      ...rt,
+      context: closeCtx ?? rt.context ?? defaultContext(),
+      signal: new AbortController().signal,
+      finalizers: [],
+      uninterruptible: true,
+    }))
   }),
   acquireRelease: (acquire, release) => make(async (rt) => {
     const resource = await acquire.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })
-    rt.finalizers.push(() => release(resource).run({ ...rt, signal: new AbortController().signal, finalizers: [], uninterruptible: true }))
+    rt.finalizers.push((closeCtx) => release(resource).run({
+      ...rt,
+      context: closeCtx ?? rt.context ?? defaultContext(),
+      signal: new AbortController().signal,
+      finalizers: [],
+      uninterruptible: true,
+    }))
     return resource
   }),
   forkScoped: (effOrOpts) => {
     const forkEff = (eff) => make(async (rt) => {
       const controller = new AbortController()
       const childFinalizers = []
-      const promise = eff.run({ signal: controller.signal, finalizers: childFinalizers }).catch((err) => {
+      const inheritedCtx = rt.context ?? defaultContext()
+      const promise = eff.run({ signal: controller.signal, finalizers: childFinalizers, context: inheritedCtx }).catch((err) => {
         if (err instanceof FiberInterrupted) return undefined
         throw err
       })
@@ -92,10 +171,11 @@ export const Effect = {
     })
     return effOrOpts && effOrOpts._eff ? forkEff(effOrOpts) : forkEff
   },
-  forkDetach: (eff) => make(async () => {
+  forkDetach: (eff) => make(async (rt) => {
     const controller = new AbortController()
     const childFinalizers = []
-    const promise = eff.run({ signal: controller.signal, finalizers: childFinalizers }).catch((err) => {
+    const inheritedCtx = rt.context ?? defaultContext()
+    const promise = eff.run({ signal: controller.signal, finalizers: childFinalizers, context: inheritedCtx }).catch((err) => {
       if (err instanceof FiberInterrupted) return undefined
       throw err
     })
@@ -128,7 +208,11 @@ export const Effect = {
     }
     return step.value
   }),
-  runPromise: (eff, opts = {}) => eff.run({ signal: opts.signal ?? new AbortController().signal, finalizers: [] }),
+  runPromise: (eff, opts = {}) => eff.run({
+    signal: opts.signal ?? new AbortController().signal,
+    finalizers: [],
+    context: opts.context ?? defaultContext(),
+  }),
 }
 
 export const Fiber = {
@@ -137,7 +221,7 @@ export const Fiber = {
 
 export const Stream = {
   runForEach: (fn) => (stream) => make(async (rt) => {
-    const iter = stream._makeIterator ? stream._makeIterator(rt.signal) : stream[Symbol.asyncIterator]()
+    const iter = stream._makeIterator ? stream._makeIterator(rt.signal, rt.context) : stream[Symbol.asyncIterator]()
     const onAbort = () => { void iter.return?.() }
     rt.signal?.addEventListener("abort", onAbort, { once: true })
     try {
@@ -230,10 +314,21 @@ function makeBroadcastBus() {
   return {
     subscribeCalls,
     get activeCount() { return subs.size },
+    get activeAmbientLocations() { return [...subs].map((s) => s.ambientLocation) },
     publish(event) {
       for (const sub of [...subs]) {
-        if (!sub.types || sub.types.includes(event.type)) sub.push(event)
+        if (sub.types && !sub.types.includes(event.type)) continue
+        // Model OpenCode Bus.local() (packages/core/src/bus.ts:745-763):
+        // when Location.Service is present in fiber context, drop events from other Locations.
+        if (sub.ambientLocation !== null && event.location && event.location !== sub.ambientLocation) continue
+        sub.push(event)
       }
+    },
+    closeAll() {
+      for (const sub of [...subs]) sub.close()
+    },
+    failAll(err) {
+      for (const sub of [...subs]) sub.fail(err)
     },
     makeContext() {
       return {
@@ -241,22 +336,31 @@ function makeBroadcastBus() {
           subscribe(input) {
             subscribeCalls.push(input)
             return {
-              _makeIterator(signal) {
+              _makeIterator(signal, context) {
                 const queue = []
                 const waiting = []
                 const sub = {
                   types: input?.types ?? null,
+                  ambientLocation: context?.location ?? null,
                   closed: false,
+                  failure: null,
                   push(ev) {
                     if (sub.closed) return
-                    if (waiting.length) waiting.shift()({ done: false, value: ev })
+                    if (waiting.length) waiting.shift().resolve({ done: false, value: ev })
                     else queue.push(ev)
+                  },
+                  fail(err) {
+                    if (sub.closed) return
+                    sub.closed = true
+                    sub.failure = err
+                    subs.delete(sub)
+                    while (waiting.length) waiting.shift().reject(err)
                   },
                   close() {
                     if (sub.closed) return
                     sub.closed = true
                     subs.delete(sub)
-                    while (waiting.length) waiting.shift()({ done: true, value: undefined })
+                    while (waiting.length) waiting.shift().resolve({ done: true, value: undefined })
                   },
                 }
                 subs.add(sub)
@@ -264,8 +368,9 @@ function makeBroadcastBus() {
                 return {
                   next() {
                     if (queue.length) return Promise.resolve({ done: false, value: queue.shift() })
+                    if (sub.failure) return Promise.reject(sub.failure)
                     if (sub.closed) return Promise.resolve({ done: true, value: undefined })
-                    return new Promise((r) => waiting.push(r))
+                    return new Promise((resolve, reject) => waiting.push({ resolve, reject }))
                   },
                   return() {
                     sub.close()
@@ -290,14 +395,17 @@ async function waitFor(pred, timeoutMs = 3000) {
   assert.fail("timed out waiting for plugin observer condition")
 }
 
-async function mountScoped(effectFn) {
-  const { Effect } = await import("effect")
+async function mountScoped(effectFn, { loadContext, closeContext } = {}) {
   const finalizers = []
-  const rt = { signal: new AbortController().signal, finalizers }
+  const rt = {
+    signal: new AbortController().signal,
+    finalizers,
+    context: loadContext ?? { location: null, loggers: [] },
+  }
   await effectFn.run(rt)
   return async () => {
     for (let i = finalizers.length - 1; i >= 0; i--) {
-      await finalizers[i]()
+      await finalizers[i](closeContext ?? rt.context)
     }
   }
 }
@@ -514,4 +622,223 @@ test("local FIFO dedup stays bounded at 256 event IDs", async (t) => {
   await waitFor(() => seen.length === 258)
   assert.equal(seen[257], "evt_fifo_0")
   await dispose()
+})
+
+test("Scope.close handoff restores Plugin.load context so Bus.local delivers events from other locations ([ap:3DT500])", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "turn-failure-handoff-"))
+  t.after(() => {
+    delete globalThis[OBSERVER_SYM]
+    rmSync(tmp, { recursive: true, force: true })
+  })
+  const snap = stageSnapshot(tmp)
+  const modUrl = pathToFileURL(join(snap, "plugins", "turn-failure-notice.ts")).href
+  const { Effect } = await import("effect")
+  const mod = await import(modUrl)
+  const { effectTurnFailureNotice } = mod
+
+  const bus = makeBroadcastBus()
+  const calls = []
+  const loggers = []
+  const loadContext = { location: null, loggers }
+  const opts = {
+    run: (_cmd, _args, payload) => Effect.sync(() => { calls.push(payload); return { ok: true } }),
+    baseEnv: { PATH: process.env.PATH },
+  }
+
+  // Mount locA and locB inside clean Plugin.load context (ambient Location stripped),
+  // but run Scope.close finalizers carrying each closing Location's @opencode/Location.
+  const disposeLocA = await mountScoped(effectTurnFailureNotice(bus.makeContext(), opts), {
+    loadContext,
+    closeContext: { location: "locA", loggers },
+  })
+  const disposeLocB = await mountScoped(effectTurnFailureNotice(bus.makeContext(), opts), {
+    loadContext,
+    closeContext: { location: "locB", loggers },
+  })
+
+  // Unload locA: Scope.close runs detach() with ambientLocation = "locA".
+  // Without restoring entry.loadContext, Bus.local() filters the handed-off stream to locA and drops locB events!
+  await disposeLocA()
+  assert.equal(bus.activeCount, 1)
+  assert.deepEqual(bus.activeAmbientLocations, [null], "handed-off stream must restore loadContext with Location.Service absent")
+
+  bus.publish({
+    id: "evt_after_handoff_locB",
+    type: "session.execution.failed",
+    created: 1700003000000,
+    location: "locB",
+    data: { sessionID: "ses_locB_1", error: { type: "provider.invalid-request", message: "boom", status: 400 } },
+  })
+  await waitFor(() => calls.length === 1)
+  assert.equal(calls[0].event_id, "evt_after_handoff_locB")
+  assert.equal(calls[0].session_id, "ses_locB_1")
+
+  assert.equal(typeof mod.getTurnFailureObserverStatus, "function")
+  const st = mod.getTurnFailureObserverStatus()
+  assert.deepEqual(Object.keys(st).sort(), ["last_error", "owner_count", "plugin_dir", "state"])
+  assert.equal(st.state, "observing")
+  assert.equal(st.owner_count, 1)
+  assert.equal(st.last_error, null)
+  assert.equal(st.plugin_dir, join(resolve(snap), "plugins"))
+
+  await disposeLocB()
+  assert.equal(mod.getTurnFailureObserverStatus(), null)
+})
+
+test("overlapping pluginDir reload installs fresh observer, retires old fiber, and ignores old detach ([ap:3DT500])", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "turn-failure-takeover-"))
+  t.after(() => {
+    delete globalThis[OBSERVER_SYM]
+    rmSync(tmp, { recursive: true, force: true })
+  })
+  const snap = stageSnapshot(tmp)
+  const modUrl = pathToFileURL(join(snap, "plugins", "turn-failure-notice.ts")).href
+  const { Effect } = await import("effect")
+  const mod = await import(modUrl)
+  const { effectTurnFailureNotice } = mod
+
+  const bus = makeBroadcastBus()
+  const callsA = []
+  const callsB = []
+  const loadContext = { location: null, loggers: [] }
+
+  const disposeSnapA = await mountScoped(
+    effectTurnFailureNotice(bus.makeContext(), {
+      pluginDir: "/snapshots/snapA/plugins",
+      run: (_cmd, _args, payload) => Effect.sync(() => { callsA.push(payload); return { ok: true } }),
+      baseEnv: { PATH: process.env.PATH },
+    }),
+    { loadContext, closeContext: { location: "locA", loggers: [] } },
+  )
+  const oldObserver = globalThis[OBSERVER_SYM]
+  assert.equal(bus.activeCount, 1)
+
+  // New snapshot attaches while snapA is still held -> must supersede globalState[OBSERVER_KEY] and retire oldObserver.
+  const disposeSnapB = await mountScoped(
+    effectTurnFailureNotice(bus.makeContext(), {
+      pluginDir: "/snapshots/snapB/plugins",
+      run: (_cmd, _args, payload) => Effect.sync(() => { callsB.push(payload); return { ok: true } }),
+      baseEnv: { PATH: process.env.PATH },
+    }),
+    { loadContext, closeContext: { location: "locB", loggers: [] } },
+  )
+
+  assert.notEqual(globalThis[OBSERVER_SYM], oldObserver, "new pluginDir must install a fresh observer")
+  assert.equal(oldObserver.retired, true, "superseded observer must be retired")
+  assert.equal(oldObserver.status().state, "retired")
+  assert.equal(bus.activeCount, 1, "superseded observer fiber must be interrupted")
+  assert.equal(typeof mod.getTurnFailureObserverStatus, "function")
+  assert.deepEqual(mod.getTurnFailureObserverStatus(), {
+    state: "observing",
+    plugin_dir: "/snapshots/snapB/plugins",
+    owner_count: 1,
+    last_error: null,
+  })
+
+  // Unloading held snapA must be a no-op that never clears snapB's global observer or disrupts its feed.
+  await disposeSnapA()
+  assert.equal(bus.activeCount, 1)
+  assert.equal(mod.getTurnFailureObserverStatus().plugin_dir, "/snapshots/snapB/plugins")
+
+  bus.publish({
+    id: "evt_takeover_1",
+    type: "session.execution.failed",
+    created: 1700004000000,
+    location: "locC",
+    data: { sessionID: "ses_takeover_1", error: { type: "provider.error", message: "after takeover" } },
+  })
+  await waitFor(() => callsB.length === 1)
+  assert.equal(callsA.length, 0, "retired snapA closure must not handle events after takeover")
+  assert.equal(callsB[0].event_id, "evt_takeover_1")
+
+  await disposeSnapB()
+  assert.equal(bus.activeCount, 0)
+  assert.equal(globalThis[OBSERVER_SYM], undefined)
+  assert.equal(mod.getTurnFailureObserverStatus(), null)
+})
+
+test("stream EOF/error transitions observer out of observing and bridge error logs via Effect.logError ([ap:3DT500])", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "turn-failure-status-"))
+  t.after(() => {
+    delete globalThis[OBSERVER_SYM]
+    rmSync(tmp, { recursive: true, force: true })
+  })
+  const snap = stageSnapshot(tmp)
+  const modUrl = pathToFileURL(join(snap, "plugins", "turn-failure-notice.ts")).href
+  const { Effect } = await import("effect")
+  const mod = await import(modUrl)
+  const { effectTurnFailureNotice } = mod
+  assert.equal(typeof mod.getTurnFailureObserverStatus, "function")
+
+  // 1. Bridge error without options.logError logs via Effect.logError, sets last_error (kind='bridge'), stays observing, and delivers next event.
+  const bus1 = makeBroadcastBus()
+  const loggers1 = []
+  const calls1 = []
+  let failOnce = true
+  const dispose1 = await mountScoped(
+    effectTurnFailureNotice(bus1.makeContext(), {
+      pluginDir: "/snapshots/status1/plugins",
+      run: (_cmd, _args, payload) =>
+        Effect.sync(() => {
+          calls1.push(payload.event_id)
+          if (failOnce) {
+            failOnce = false
+            throw new Error("bridge exploded")
+          }
+          return { ok: true }
+        }),
+      baseEnv: { PATH: process.env.PATH },
+    }),
+    { loadContext: { location: null, loggers: loggers1 } },
+  )
+  bus1.publish({
+    id: "evt_bridge_err_1",
+    type: "session.execution.failed",
+    created: 1700005000000,
+    data: { sessionID: "ses_b1", error: { type: "provider.timeout", message: "t1" } },
+  })
+  await waitFor(() => loggers1.length === 1)
+  assert.match(loggers1[0], /bridge exploded/)
+  const stAfterBridgeErr = mod.getTurnFailureObserverStatus()
+  assert.equal(stAfterBridgeErr.state, "observing")
+  assert.equal(stAfterBridgeErr.last_error.kind, "bridge")
+  assert.match(stAfterBridgeErr.last_error.message, /bridge exploded/)
+  assert.equal(typeof stAfterBridgeErr.last_error.at_ms, "number")
+
+  bus1.publish({
+    id: "evt_bridge_ok_2",
+    type: "session.execution.failed",
+    created: 1700005001000,
+    data: { sessionID: "ses_b2", error: { type: "provider.timeout", message: "t2" } },
+  })
+  await waitFor(() => calls1.length === 2)
+  assert.equal(calls1[1], "evt_bridge_ok_2")
+
+  // 2. Unexpected normal stream EOF transitions state to "stream_ended" (never lying "observing").
+  bus1.closeAll()
+  await waitFor(() => mod.getTurnFailureObserverStatus()?.state === "stream_ended")
+  assert.equal(mod.getTurnFailureObserverStatus().state, "stream_ended")
+  await dispose1()
+  assert.equal(mod.getTurnFailureObserverStatus(), null)
+
+  // 3. Stream error transitions state to "stream_error", records last_error (kind='stream'), and logs via Effect.logError.
+  const bus2 = makeBroadcastBus()
+  const loggers2 = []
+  const dispose2 = await mountScoped(
+    effectTurnFailureNotice(bus2.makeContext(), {
+      pluginDir: "/snapshots/status2/plugins",
+      run: () => Effect.succeed({ ok: true }),
+      baseEnv: { PATH: process.env.PATH },
+    }),
+    { loadContext: { location: null, loggers: loggers2 } },
+  )
+  bus2.failAll(new Error("pubsub died"))
+  await waitFor(() => mod.getTurnFailureObserverStatus()?.state === "stream_error")
+  const stStreamErr = mod.getTurnFailureObserverStatus()
+  assert.equal(stStreamErr.state, "stream_error")
+  assert.equal(stStreamErr.last_error.kind, "stream")
+  assert.match(stStreamErr.last_error.message, /pubsub died/)
+  assert.equal(typeof stStreamErr.last_error.at_ms, "number")
+  assert.ok(loggers2.some((line) => /pubsub died/.test(line)), "stream error must log via Effect.logError")
+  await dispose2()
 })
