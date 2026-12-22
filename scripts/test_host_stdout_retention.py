@@ -1333,3 +1333,374 @@ def test_p7_locality_unknowns_symlinks_and_idempotent_repetition(tmp_path, monke
         h.close_stores()
         eng.close()
 
+
+def test_r01_busy_store_does_not_stall_event_loop(tmp_path, monkeypatch):
+    """R-01: busy state write lock in truncate_superseded_stdout must not stall the event loop at Host.resume, Runtime._attach, or adoption.start."""
+    import threading
+    import time
+
+    _test_u3_host_fixture.bind_f1_and_f4_ownership(tmp_path, monkeypatch, name="_f1_r01_offloop")
+    monkeypatch.setattr(
+        host_mod.close_task.census,
+        "by_binding",
+        lambda sid, gen, **kw: {"processes": [], "unknown_proc_entries": []},
+    )
+    eng_path = tmp_path / "engine.sqlite3"
+    eng = _open_engine(tmp_path, with_login=True)
+    eng2 = EngineStore.open(eng_path)
+    cgroup_root = tmp_path / "cgroup"
+    (cgroup_root / "engine-room.slice").mkdir(parents=True)
+
+    claude_exit, _ = _write_claude_child_script(tmp_path, "r01_claude_exit", exit_after_emit=True)
+    claude_live, claude_ready = _write_claude_child_script(tmp_path, "r01_claude_live", exit_after_emit=False)
+
+    def claude_builder(gen_dir, *, generation, **kw):
+        script = claude_exit if generation == 1 else claude_live
+        return {"argv": [sys.executable, "-u", str(script), str(generation)], "env": dict(os.environ)}
+
+    neon_exit, neon_exit_ready = _write_neon_child_script(tmp_path, "r01_neon_exit", exit_after_emit=True)
+    neon_live, neon_live_ready = _write_neon_child_script(tmp_path, "r01_neon_live", exit_after_emit=False)
+
+    def neon_builder(*, execution_id, generation, run_dir, host_socket, binding, add_dirs=()):
+        sid = execution_id[4:]
+        unit = antigravity.neon_scope_unit_name(sid, generation)
+        ev_file = cgroup_root / "engine-room.slice" / unit / "cgroup.events"
+        script = neon_exit if generation == 1 else neon_live
+        return {
+            "argv": [sys.executable, "-u", str(script), str(generation), str(ev_file)],
+            "env": dict(os.environ),
+            "mcp_servers": [],
+        }
+
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        auth_reader=_fake_auth_reader,
+        bound_usage_reader=_fake_bound_usage_reader,
+        launch_builder=claude_builder,
+        agy_launch_builder=neon_builder,
+        agy_scope_spawner=_fake_scope_spawner(cgroup_root),
+        cgroup_root=cgroup_root,
+    )
+    h_adopt = host_mod.Host(
+        root=tmp_path / "host-adopt",
+        socket_path=tmp_path / "host-adopt.sock",
+        engine_store=eng,
+        auth_reader=_fake_auth_reader,
+        bound_usage_reader=_fake_bound_usage_reader,
+    )
+
+    hold_s = 0.45
+
+    def _install_busy_probe(target_host: host_mod.Host, active: dict[str, str | None], records: list[dict[str, object]]):
+        orig = target_host.truncate_superseded_stdout
+
+        def _wrapped(execution_id: str) -> None:
+            label = active.get("label")
+            target_exec = active.get("exec_id")
+            if label is None or execution_id != target_exec:
+                orig(execution_id)
+                return
+            lock_held = threading.Event()
+            timings: dict[str, float] = {}
+
+            def _hold_write_lock() -> None:
+                with eng2.write("state"):
+                    timings["hold_start"] = time.monotonic()
+                    lock_held.set()
+                    time.sleep(hold_s)
+                    timings["hold_end"] = time.monotonic()
+
+            holder = threading.Thread(target=_hold_write_lock)
+            holder.start()
+            assert lock_held.wait(timeout=5.0), f"failed to acquire busy-store write lock for {label}"
+            call_start = time.monotonic()
+            try:
+                orig(execution_id)
+            finally:
+                call_end = time.monotonic()
+                holder.join(timeout=5.0)
+                assert not holder.is_alive()
+            call_idx = sum(1 for r in records if r["label"] == label) + 1
+            records.append(
+                {
+                    "label": label,
+                    "call_index": call_idx,
+                    "exec_id": execution_id,
+                    "hold_start": timings["hold_start"],
+                    "hold_end": timings["hold_end"],
+                    "call_start": call_start,
+                    "call_end": call_end,
+                }
+            )
+
+        monkeypatch.setattr(target_host, "truncate_superseded_stdout", _wrapped)
+
+    async def _run_with_heartbeat(coro):
+        stop_ev = asyncio.Event()
+        ticks: list[float] = []
+
+        async def _beat() -> None:
+            while not stop_ev.is_set():
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.01)
+
+        beat_task = asyncio.create_task(_beat())
+        await asyncio.sleep(0.02)
+        try:
+            result = await coro
+        finally:
+            stop_ev.set()
+            await beat_task
+        return result, ticks
+
+    def _evaluate_stalls(
+        records: list[dict[str, object]], ticks: list[float], stalls: list[str]
+    ) -> None:
+        for rec in records:
+            hold_start = float(rec["hold_start"])
+            hold_end = float(rec["hold_end"])
+            call_end = float(rec["call_end"])
+            assert call_end >= hold_end - 0.02, (
+                f"{rec['label']}#{rec['call_index']} returned before busy lock released "
+                f"(call_end={call_end:.3f}, hold_end={hold_end:.3f})"
+            )
+            window_ticks = [t for t in ticks if hold_start + 0.02 <= t <= hold_end - 0.02]
+            pts = [hold_start, *window_ticks, hold_end]
+            max_gap = max(b - a for a, b in zip(pts, pts[1:]))
+            if len(window_ticks) < 5 or max_gap >= 0.25:
+                stalls.append(
+                    f"{rec['label']}#{rec['call_index']}: ticks={len(window_ticks)}, "
+                    f"max_gap={max_gap:.3f}s, hold={hold_end - hold_start:.3f}s"
+                )
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        active: dict[str, str | None] = {"label": None, "exec_id": None}
+        all_records: list[dict[str, object]] = []
+        stalls: list[str] = []
+        _install_busy_probe(h, active, all_records)
+        _install_busy_probe(h_adopt, active, all_records)
+
+        reap_targets: dict[tuple[str, int], object] = {}
+        real_stop = host_mod.close_task.stop_generation
+
+        async def _stop_and_reap(owner, session_id, generation, **kwargs):
+            result = await real_stop(owner, session_id, generation, **kwargs)
+            proc_obj = reap_targets.pop((session_id, generation), None)
+            if proc_obj is not None:
+                await proc_obj.wait()
+            return result
+
+        monkeypatch.setattr(host_mod.close_task, "stop_generation", _stop_and_reap)
+
+        try:
+            # 1. Host.resume (both calls: nonresident replacement drain + post-publication)
+            uid_c = str(uuid.uuid4())
+            res_c1 = await h.launch(
+                native_uuid=uid_c,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="R01 Claude prompt",
+                auto_initialize=False,
+            )
+            exec_id_c = res_c1["execution_id"]
+            rd_c = Path(res_c1["run_dir"])
+            (rd_c / "settings.json").write_text("{}", encoding="utf-8")
+            (rd_c / "mcp.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+            (rd_c / "launch.json").write_text('{"argv":[]}', encoding="utf-8")
+            sess_c1 = h.sessions.get(uid_c)
+            if sess_c1 is not None:
+                await asyncio.wait_for(sess_c1.drained_event.wait(), timeout=5.0)
+            with eng.write("state") as tx:
+                session_writers.confirm_model(tx, session=exec_id_c, generation=1, model="anthropic/claude-opus-4-6")
+
+            res_c2 = await h.resume(
+                execution_id=exec_id_c,
+                expect_generation=1,
+                live_replacement=False,
+                model="anthropic/claude-opus-4-6",
+                auto_initialize=False,
+            )
+            assert res_c2["generation"] == 2
+            await _wait_for(lambda: claude_ready.exists() and claude_ready.read_text(encoding="utf-8") == "2", label="claude g2 ready")
+            await _wait_for(
+                lambda: (Room.over(eng).session(exec_id_c, live=False)["data"]["read_offset"] or 0) > 0,
+                label="claude g2 stdout projected",
+            )
+            # Re-populate g1 stdout (missed retirement) and detach g2 so Host.resume exercises BOTH call sites!
+            c_g1_out = rd_c / "g000001" / "stdout.bin"
+            c_g2_out = rd_c / "g000002" / "stdout.bin"
+            c_g1_out.write_bytes(b"claude-g1-missed-before-g3\n")
+            assert c_g2_out.stat().st_size > 0
+            sess_c2 = h.sessions.pop(uid_c)
+            for t in sess_c2.tasks:
+                t.cancel()
+            await asyncio.gather(*sess_c2.tasks, return_exceptions=True)
+            sess_c2.process.close_readers()
+            reap_targets[(exec_id_c, 2)] = sess_c2.process
+
+            before_c = len(all_records)
+            active["label"] = "Host.resume"
+            active["exec_id"] = exec_id_c
+            try:
+                res_c3, ticks_c = await _run_with_heartbeat(
+                    h.resume(
+                        execution_id=exec_id_c,
+                        expect_generation=2,
+                        live_replacement=True,
+                        model="anthropic/claude-opus-4-6",
+                        auto_initialize=False,
+                        stop_grace_s=2.0,
+                        kill_grace_s=1.0,
+                    )
+                )
+            finally:
+                active["label"] = None
+                active["exec_id"] = None
+            assert res_c3["generation"] == 3
+            c_recs = all_records[before_c:]
+            assert len(c_recs) == 2, f"expected 2 Host.resume calls, got {c_recs!r}"
+            assert c_g1_out.stat().st_size == 0
+            assert c_g2_out.stat().st_size == 0
+            _evaluate_stalls(c_recs, ticks_c, stalls)
+
+            sess_c3 = h.sessions.get(uid_c)
+            if sess_c3 is not None:
+                await h.stop_session(exec_id_c, 3, stop_grace_s=2.0, kill_grace_s=1.0)
+                await asyncio.wait_for(sess_c3.drained_event.wait(), timeout=5.0)
+
+            # 2. Runtime._attach (both calls: nonresident replacement drain + post-publication)
+            uid_n = str(uuid.uuid4())
+            res_n1 = await h.antigravity.launch(
+                native_uuid=uid_n,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                system_prompt="R01 Neon prompt",
+                auto_setup=False,
+            )
+            exec_id_n = res_n1["execution_id"]
+            rd_n = Path(res_n1["run_dir"])
+            await _wait_for(lambda: neon_exit_ready.exists(), label="neon g1 ready")
+            sess_n1 = h.antigravity.sessions.get(uid_n)
+            if sess_n1 is not None:
+                await asyncio.wait_for(sess_n1.drained_event.wait(), timeout=5.0)
+            with eng.write("state") as tx:
+                session_writers.confirm_model(tx, session=exec_id_n, generation=1, model="antigravity/gemini-4-neon")
+
+            res_n2 = await h.antigravity.resume(
+                execution_id=exec_id_n,
+                expect_generation=1,
+                live_replacement=False,
+                model="antigravity/gemini-4-neon",
+                auto_setup=False,
+            )
+            assert res_n2["generation"] == 2
+            await _wait_for(lambda: neon_live_ready.exists() and neon_live_ready.read_text(encoding="utf-8") == "2", label="neon g2 ready")
+            await _wait_for(
+                lambda: (Room.over(eng).session(exec_id_n, live=False)["data"]["read_offset"] or 0) > 0,
+                label="neon g2 stdout projected",
+            )
+            # Re-populate g1 stdout and detach g2 so Runtime._attach exercises BOTH call sites!
+            n_g1_out = rd_n / "g000001" / "stdout.bin"
+            n_g2_out = rd_n / "g000002" / "stdout.bin"
+            n_g1_out.write_bytes(b"neon-g1-missed-before-g3\n")
+            assert n_g2_out.stat().st_size > 0
+            sess_n2 = h.antigravity.sessions.pop(uid_n)
+            for t in sess_n2.tasks:
+                t.cancel()
+            await asyncio.gather(*sess_n2.tasks, return_exceptions=True)
+            sess_n2.process.close_readers()
+            reap_targets[(exec_id_n, 2)] = sess_n2.process
+
+            before_n = len(all_records)
+            active["label"] = "Runtime._attach"
+            active["exec_id"] = exec_id_n
+            try:
+                res_n3, ticks_n = await _run_with_heartbeat(
+                    h.antigravity.resume(
+                        execution_id=exec_id_n,
+                        expect_generation=2,
+                        live_replacement=True,
+                        model="antigravity/gemini-4-neon",
+                        auto_setup=False,
+                        stop_grace_s=2.0,
+                        kill_grace_s=1.0,
+                    )
+                )
+            finally:
+                active["label"] = None
+                active["exec_id"] = None
+            assert res_n3["generation"] == 3
+            n_recs = all_records[before_n:]
+            assert len(n_recs) == 2, f"expected 2 Runtime._attach calls, got {n_recs!r}"
+            assert n_g1_out.stat().st_size == 0
+            assert n_g2_out.stat().st_size == 0
+            _evaluate_stalls(n_recs, ticks_n, stalls)
+
+            await h.antigravity.close(execution_id=exec_id_n, generation=3, stop_grace_s=2.0, kill_grace_s=1.0)
+            sess_n3 = h.antigravity.sessions.get(uid_n)
+            if sess_n3 is not None:
+                await asyncio.wait_for(sess_n3.drained_event.wait(), timeout=5.0)
+
+            # 3. adoption.start (1 call per eligible running session)
+            boot_id = proc_mod._read_boot_id(proc_mod.BOOT_ID_PATH) or "boot-r01"
+            uid_a = str(uuid.uuid4())
+            exec_id_a = f"cc-{uid_a}"
+            rd_a = tmp_path / "rd-r01-adopt"
+            (rd_a / "g000001").mkdir(parents=True)
+            (rd_a / "g000002").mkdir(parents=True)
+            a_g1_out = rd_a / "g000001" / "stdout.bin"
+            a_g2_out = rd_a / "g000002" / "stdout.bin"
+            a_g1_out.write_bytes(b"adopt-g1-missed-before-start\n")
+            a_g2_out.write_bytes(b"adopt-g2-current\n")
+            with eng.write(_test_u3_host_fixture.start_write_modules()) as tx:
+                session_writers.start(
+                    tx,
+                    core_row={
+                        "id": exec_id_a, "engine": "claude", "program": None, "socket": None, "parent": None,
+                        "role": "worker", "model": None,
+                        "requested_model": "anthropic/claude-opus-4-6", "generation": 1,
+                        "pid": None, "pid_start": None, "boot_id": boot_id, "binding_sha256": "a" * 64,
+                        "spool": None, "read_offset": None, "seat": None, "holds_seat": 0,
+                        "covered_seq": 0, "program_kind": "freestanding", "run_dir": str(rd_a),
+                        "cwd": str(tmp_path), "effort": "high", "close_on_done": 0,
+                    },
+                )
+                tx.execute(
+                    "UPDATE sessions SET generation = 2, drained_generation = 2, spool = ? WHERE id = ?",
+                    (str(a_g2_out), exec_id_a),
+                )
+
+            before_a = len(all_records)
+            active["label"] = "adoption.start"
+            active["exec_id"] = exec_id_a
+            try:
+                _, ticks_a = await _run_with_heartbeat(adoption.start(h_adopt))
+            finally:
+                active["label"] = None
+                active["exec_id"] = None
+            a_recs = all_records[before_a:]
+            assert len(a_recs) == 1, f"expected 1 adoption.start call, got {a_recs!r}"
+            assert a_g1_out.stat().st_size == 0
+            assert a_g2_out.read_bytes() == b"adopt-g2-current\n"
+            _evaluate_stalls(a_recs, ticks_a, stalls)
+
+            assert len(all_records) == 5, f"expected 5 total probed calls across all 3 functions, got {len(all_records)}"
+            assert not stalls, "busy store stalled the host event loop:\n  " + "\n  ".join(stalls)
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h_adopt.close_stores()
+        h.close_stores()
+        eng2.close()
+        eng.close()
+
+
