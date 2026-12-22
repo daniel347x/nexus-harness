@@ -347,6 +347,14 @@ reconcile and Rule C idle eviction; a member that
 never replies leaves the receipt collecting until existing reconcile and idle
 eviction; an external close during a deferred final turn leaves the self-close
 receipt uncompleted or its late attempt records the target already absent.
+Tolerated (host unreachable during ordinary lifecycle pass): if `oc-claude-host`
+is unexpectedly unreachable outside a quiet window during `job:oc-lifecycle`
+Phase 2, overdue Claude/Neon stops still commit Core `mark_stopped(cause='act')`
+and one `session_stop_receipts` row before dialing `host.sock`, file one
+per-session keyed `lifecycle-unsettled:<sid>:<gen>:stop_not_known:host_unreachable`
+Desk notice (distinct from later native-stop failure codes), and heal on the
+next 5-minute pass via Phase 1 `read_process` reconciliation once the host
+returns (`oc-session-recover` surfaces host unavailability within 60 s).
 Receipt evidence is not coverage, a done card, an answer, process-exit proof or
 purge permission.
 
