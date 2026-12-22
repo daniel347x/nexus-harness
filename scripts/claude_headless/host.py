@@ -42,6 +42,7 @@ _SCRIPTS = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import allocator_providers
 from engine.room import Room
 from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
@@ -1751,7 +1752,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics, and signal-free I-9 adoption. Startup warm buckets distinguish adopted writable streams from input_not_known deaf streams, ended and uncertain.,
+    #   comment=Load config/allocator-providers.json via allocator_providers.load_provider_data() when model_catalog is None (failing loudly before private_dir/host.lock), then initialize the two-table host restart store and Core engine store with one max_workers=1 host-db executor, shut down before closing Core. Preserve F1 reader DI, host.lock, C7 transfer, Runtime and metrics, and signal-free I-9 adoption. Startup warm buckets distinguish adopted writable streams from input_not_known deaf streams, ended and uncertain.,
     # ]
     def __init__(
         self,
@@ -1776,13 +1777,15 @@ class Host:
     ) -> None:
         from .host_start import _identity_from_file
 
+        self.model_catalog = (
+            allocator_providers.load_provider_data() if model_catalog is None else model_catalog
+        )
         self.source = _identity_from_file(__file__)
         self.root = private_dir(root)
         self.socket_path = Path(socket_path)
         self.proc = Path(proc)
         self.boot_id_path = Path(boot_id_path)
         self.cgroup_root = Path(cgroup_root)
-        self.model_catalog = model_catalog
 
         self.host_lock = owner_lock(self.root / "host.lock", inherited_fd=host_lock_fd)
         self.start_operation = operation_id

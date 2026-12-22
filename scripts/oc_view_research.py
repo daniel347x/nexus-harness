@@ -213,10 +213,10 @@ def read_stage_exclusions(run: dict[str, Any], *, room: Any = None) -> tuple[str
     """Re-read live exclusions before starting any Boom stage (tightening governs the next stage)."""
     if run.get("programless"):
         return _normalize_exclusions(run.get("exclusions"))
-    program = run.get("program")
+    program = run.get("programHandle")
     if not isinstance(program, str) or not program.strip():
         raise ScopeError(
-            "unknown_target_program: run carries neither a recorded program nor programless scope",
+            "unknown_target_program: run carries neither a recorded programHandle nor programless scope",
             code="unknown_target_program",
         )
     return read_program_exclusions(program.strip(), room=room)
@@ -424,7 +424,7 @@ async def run_stage_seat(
     """Run one recorded selected attempt, preserving failures rather than selecting another seat."""
 
     run_id = str(run.get("runId") or "run")
-    program = None if run.get("programless") else run.get("programHandle") or run.get("program")
+    program = None if run.get("programless") else run.get("programHandle")
     rows = run.setdefault("seats", {}).setdefault(role, [])
 
     async def save(**extra) -> None:
