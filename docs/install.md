@@ -159,17 +159,13 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    This explicit act creates the default OpenCode native Location used by
    quick, cast, standing and daily sessions; it is not a doctrine-install
    prerequisite, and no launch-time directory fallback is added.
-   Install the payload
-   proxy system unit (`oc-payload-proxy.service`) as the setup user (staging
-   first because `proxy/oc_payload_proxy.sh install` writes to `--unit-dir`
-   without `sudo` while reading `os.getuid()` for `User=`/`HOME=`):
+   Install and enable the payload proxy system unit (`oc-payload-proxy.service`)
+   as the setup user (the installer renders the calling user's `User=`/`HOME=`
+   and writes `/etc/systemd/system/oc-payload-proxy.service` and calls
+   `systemctl` through `sudo -n`):
 
    ```bash
-   bash "$C/proxy/oc_payload_proxy.sh" install --unit-dir /tmp/oc-proxy-unit --no-systemctl
-   sudo -n install -m 0644 -o root -g root /tmp/oc-proxy-unit/oc-payload-proxy.service /etc/systemd/system/oc-payload-proxy.service
-   rm -rf /tmp/oc-proxy-unit
-   sudo -n systemctl daemon-reload
-   sudo -n systemctl enable oc-payload-proxy.service
+   bash "$C/proxy/oc_payload_proxy.sh" install
    ```
 
    Then from the companion root in a WSL login

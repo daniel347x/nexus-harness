@@ -3,12 +3,13 @@
 #
 # Commands:
 #   install [--unit-dir DIR] [--no-systemctl] [--systemctl BIN]
-#                                               Write oc-payload-proxy.service and enable it.
+#                                               Write oc-payload-proxy.service (sudo -n tee + chmod 0644 by default; ordinary write with --unit-dir) and enable it via sudo -n systemctl.
 #   start | stop | restart (cold)               Delegate to sudo -n systemctl oc-payload-proxy.service.
 #   status                                      systemctl status (unprivileged read) + supervisor.json + I-9.
 #   reload                                      Warm handoff via sudo -n systemctl reload; report systemd + supervisor.json + I-9.
-#   The acting verbs (start, stop, restart, reload) run `sudo -n` because polkit refuses a bare systemctl
-#   from the service user ([ap:KHJSJP]); the reads (show, status) stay unprivileged. --systemctl BIN swaps
+#   The acting verbs (install, start, stop, restart, reload) run `sudo -n` because writing /etc/systemd/system
+#   and acting on system systemd require privilege from the service user ([ap:KHJSJP]); the reads (show, status)
+#   stay unprivileged, and --unit-dir stays an ordinary write by the calling user. --systemctl BIN swaps
 #   the systemctl binary only.
 #   log [N]                                     Tail the request summary log.
 #   tail [N]                                    Show recent journalctl lines for oc-payload-proxy.service.
@@ -79,13 +80,14 @@ PY
 
 cmd_install() {
   local unit_dir="/etc/systemd/system"
+  local custom_unit_dir=0
   local run_systemctl=1
   local ctl="systemctl"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --unit-dir)
         [ "$#" -ge 2 ] || { echo "install: --unit-dir requires a directory" >&2; exit 2; }
-        unit_dir="$2"; shift 2 ;;
+        unit_dir="$2"; custom_unit_dir=1; shift 2 ;;
       --no-systemctl)
         run_systemctl=0; shift ;;
       --systemctl)
@@ -105,8 +107,8 @@ cmd_install() {
   local mem_host="${fields[3]}"
   local proxy_entry="${fields[4]}"
 
-  mkdir -p "$unit_dir"
-  cat > "$unit_dir/$UNIT" <<EOF
+  local unit_text
+  unit_text="$(cat <<EOF
 [Unit]
 Description=OpenCode local payload proxy
 After=network.target
@@ -127,10 +129,19 @@ ExecStart=/usr/bin/python3 ${mem_host} /usr/bin/python3 ${proxy_entry} supervise
 [Install]
 WantedBy=multi-user.target
 EOF
+)"
+
+  if [ "$custom_unit_dir" -eq 1 ]; then
+    mkdir -p "$unit_dir"
+    printf '%s\n' "$unit_text" > "$unit_dir/$UNIT"
+  else
+    printf '%s\n' "$unit_text" | sudo -n tee "$unit_dir/$UNIT" >/dev/null
+    sudo -n chmod 0644 "$unit_dir/$UNIT"
+  fi
 
   if [ "$run_systemctl" -eq 1 ]; then
-    "$ctl" daemon-reload
-    "$ctl" enable "$UNIT"
+    sudo -n "$ctl" daemon-reload
+    sudo -n "$ctl" enable "$UNIT"
   fi
   echo "installed $unit_dir/$UNIT"
 }
