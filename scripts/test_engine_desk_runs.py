@@ -3459,3 +3459,362 @@ def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path,
         assert neon_grill_dispatches[0]["agent"] == "quick-neon-xhigh"
     finally:
         store.close()
+
+
+# =====================================================================
+# Locked [ap:M1BO23] rev 2 (Desk program ownership from sessions.program)
+# =====================================================================
+
+
+def test_desk_program_ownership_relayed_conductor_ask(tmp_path, monkeypatch, capsys):
+    """[ap:M1BO23] rev 2 test 1: relayed Conductor ask resolves [ap:PRGOPN] across dry-run, live cmd_run, and cmd_rule."""
+    store, room, desk, cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch, "ses_prog_own")
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses_primary", env=_env("ses_primary"), now_ms=1000)
+        desk.set_mode("[ap:PRGOPN]", bar=[1], grill_mode="required", caller="ses_primary", env=_env("ses_primary"), now_ms=1001)
+
+        ask_id = _insert_passed_message(
+            store,
+            key="ask:prog-own:relayed",
+            kind="ask",
+            sender="ses_prog_open",
+            to="role:inbox",
+            passed_to="ses_inbox",
+            passed_seq=1,
+            body="Need Desk ruling for [ap:PRGOPN].",
+        )
+        rel = desk.record_inbox_relay(
+            "role:desk",
+            [ask_id],
+            key="k-prog-own-1",
+            caller="ses_inbox",
+            env=_env("ses_inbox"),
+            now=200.0,
+        )
+        rel_mid = rel["relay_message_id"]
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=1, passed_at=205.0 WHERE id=?",
+                (rel_mid,),
+            )
+
+        parser = oc_desk.build_parser()
+
+        dry_programs: list[list[str]] = []
+        rc_dry = oc_desk.cmd_run(
+            parser.parse_args(["run", "--from-messages", f"M-{rel_mid}", "--dry-run", "--json"]),
+            cfg,
+            caller="ses_desk",
+            read_desk_page=lambda _h: "Desk standing instructions.",
+            conversation=lambda _c, progs: (dry_programs.append(list(progs)), "")[1],
+            env=_env("ses_desk"),
+            desk=desk,
+        )
+        assert rc_dry == 0, capsys.readouterr()
+        dry = json.loads(capsys.readouterr().out)
+        assert dry["items"][0]["program"] == "[ap:PRGOPN]"
+        assert "Program: [ap:PRGOPN]" in dry["message"]
+        assert "Bar: 1 · Grill Me: required" in dry["message"]
+        assert dry_programs == [["[ap:PRGOPN]"]]
+
+        live_programs: list[list[str]] = []
+        rc_run = oc_desk.cmd_run(
+            parser.parse_args(
+                ["run", "--from-messages", f"M-{rel_mid}", "--run-id", "DK-20261222-000101", "--json"]
+            ),
+            cfg,
+            caller="ses_desk",
+            read_desk_page=lambda _h: "Desk standing instructions.",
+            conversation=lambda _c, progs: (live_programs.append(list(progs)), "")[1],
+            engine="opencode",
+            catalog=_CATALOG,
+            env=_env("ses_desk"),
+            now=300.0,
+            desk=desk,
+        )
+        assert rc_run == 0, capsys.readouterr()
+        run_out = json.loads(capsys.readouterr().out)
+        assert live_programs == [["[ap:PRGOPN]"]]
+        m1_body = room.message(run_out["m1_message_id"])["data"]["body"]
+        assert "Program: [ap:PRGOPN]" in m1_body
+        assert "Bar: 1 · Grill Me: required" in m1_body
+
+        draft_doc = _draft_payload(outcome="decided", program=None, root_message_id=ask_id)
+        assert "program" not in draft_doc and "program_ap" not in draft_doc
+        draft_path = _write_draft(tmp_path, "relayed-no-program.yaml", draft_doc)
+        w_sid = run_out["desk_session"]
+        rc_rule = oc_desk.cmd_rule(
+            parser.parse_args(
+                [
+                    "rule",
+                    "--run",
+                    "DK-20261222-000101",
+                    "--root",
+                    f"M-{ask_id}",
+                    "--file",
+                    str(draft_path),
+                    "--deliver",
+                    "to-program",
+                    "--json",
+                ]
+            ),
+            cfg,
+            caller=w_sid,
+            ingest=lambda _c: {"ok": True},
+            env=_env(w_sid),
+            now=310.0,
+            desk=desk,
+        )
+        assert rc_rule == 0, capsys.readouterr()
+        rule_out = json.loads(capsys.readouterr().out)
+        assert rule_out["created"] is True
+        assert rule_out["deliver"] == "to-program"
+
+        stored = room.desk_ruling(rule_out["ruling"])["data"]
+        assert stored["bar"] == [1]
+        assert stored["grill"]["mode"] == "required"
+        assert stored["item"]["program"] == "[ap:PRGOPN]"
+        row_prog = store.read(
+            "SELECT program_ap FROM desk_rulings WHERE ruling_id = ?",
+            (rule_out["ruling"],),
+        )[0]["program_ap"]
+        assert row_prog == "[ap:PRGOPN]"
+        sent = room.message(rule_out["message_id"])["data"]
+        assert sent["to"] == "program:[ap:PRGOPN]"
+    finally:
+        store.close()
+
+
+def test_desk_program_ownership_unseated_stopped_program_session(tmp_path, capsys):
+    """[ap:M1BO23] rev 2 test 2 ([ap:KXIBFV] lock correction): unseated stopped session still resolves its program."""
+    store, _room, desk, cfg = _open_world(tmp_path)
+    try:
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses_primary", env=_env("ses_primary"), now_ms=1000)
+        desk.set_mode("[ap:PRGOPN]", bar=[1], grill_mode="required", caller="ses_primary", env=_env("ses_primary"), now_ms=1001)
+
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions
+                   (id, engine, role, program, program_kind, seat, holds_seat, live_state, close_on_done, covered_seq, started_at)
+                   VALUES ('ses_prog_stopped', 'opencode', 'worker', '[ap:PRGOPN]', 'program', NULL, 0, 'stopped', 0, 0, 100.0)"""
+            )
+
+        mid = _insert_passed_message(
+            store,
+            key="ask:prog-own:stopped",
+            kind="ask",
+            sender="ses_prog_stopped",
+            to="role:desk",
+            passed_to="ses_desk",
+            passed_seq=1,
+        )
+        parser = oc_desk.build_parser()
+        seen_programs: list[list[str]] = []
+        rc = oc_desk.cmd_run(
+            parser.parse_args(["run", "--from-messages", f"M-{mid}", "--dry-run", "--json"]),
+            cfg,
+            caller="ses_desk",
+            read_desk_page=lambda _h: "Desk standing instructions.",
+            conversation=lambda _c, progs: (seen_programs.append(list(progs)), "")[1],
+            env=_env("ses_desk"),
+            desk=desk,
+        )
+        assert rc == 0, capsys.readouterr()
+        dry = json.loads(capsys.readouterr().out)
+        assert dry["items"][0]["program"] == "[ap:PRGOPN]"
+        assert "Program: [ap:PRGOPN]" in dry["message"]
+        assert "Bar: 1 · Grill Me: required" in dry["message"]
+        assert seen_programs == [["[ap:PRGOPN]"]]
+    finally:
+        store.close()
+
+
+def test_desk_program_ownership_freestanding_and_job_senders(tmp_path, capsys):
+    """[ap:M1BO23] rev 2 test 3: freestanding session and job: sender resolve to None / default mode / empty feed."""
+    store, _room, desk, cfg = _open_world(tmp_path)
+    try:
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses_primary", env=_env("ses_primary"), now_ms=1000)
+        desk.set_mode("[ap:PRGOPN]", bar=[1], grill_mode="required", caller="ses_primary", env=_env("ses_primary"), now_ms=1001)
+
+        m_free = _insert_passed_message(
+            store,
+            key="ask:prog-own:free",
+            kind="ask",
+            sender="ses_primary",
+            to="role:desk",
+            passed_to="ses_desk",
+            passed_seq=1,
+        )
+        m_job = _insert_passed_message(
+            store,
+            key="notice:prog-own:job",
+            kind="notice",
+            sender="job:oc-tripwire",
+            to="role:desk",
+            passed_to="ses_desk",
+            passed_seq=2,
+        )
+        parser = oc_desk.build_parser()
+        for mid in (m_free, m_job):
+            seen_programs: list[list[str]] = []
+            rc = oc_desk.cmd_run(
+                parser.parse_args(["run", "--from-messages", f"M-{mid}", "--dry-run", "--json"]),
+                cfg,
+                caller="ses_desk",
+                read_desk_page=lambda _h: "Desk standing instructions.",
+                conversation=lambda _c, progs: (seen_programs.append(list(progs)), "")[1],
+                env=_env("ses_desk"),
+                desk=desk,
+            )
+            assert rc == 0, capsys.readouterr()
+            dry = json.loads(capsys.readouterr().out)
+            assert dry["items"][0]["program"] is None
+            assert "Program: none" in dry["message"]
+            assert "Bar: 1,2 · Grill Me: auto" in dry["message"]
+            assert seen_programs == [[]]
+    finally:
+        store.close()
+
+
+def test_desk_program_ownership_multi_item_batch_dedupe(tmp_path, monkeypatch, capsys):
+    """[ap:M1BO23] rev 2 test 4: two relayed asks from [ap:PRGOPN] pass ['[ap:PRGOPN]'] once in dry-run and live cmd_run."""
+    store, _room, desk, cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch, "ses_prog_dedupe")
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses_primary", env=_env("ses_primary"), now_ms=1000)
+        desk.set_mode("[ap:PRGOPN]", bar=[1], grill_mode="required", caller="ses_primary", env=_env("ses_primary"), now_ms=1001)
+
+        a1 = _insert_passed_message(
+            store, key="ask:prog-own:d1", kind="ask", sender="ses_prog_open", to="role:inbox", passed_to="ses_inbox", passed_seq=1
+        )
+        a2 = _insert_passed_message(
+            store, key="ask:prog-own:d2", kind="ask", sender="ses_prog_open", to="role:inbox", passed_to="ses_inbox", passed_seq=2
+        )
+        rel = desk.record_inbox_relay(
+            "role:desk",
+            [a1, a2],
+            key="k-prog-own-dedupe",
+            caller="ses_inbox",
+            env=_env("ses_inbox"),
+            now=200.0,
+        )
+        rel_mid = rel["relay_message_id"]
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=1, passed_at=205.0 WHERE id=?",
+                (rel_mid,),
+            )
+
+        parser = oc_desk.build_parser()
+
+        dry_programs: list[list[str]] = []
+        rc_dry = oc_desk.cmd_run(
+            parser.parse_args(["run", "--from-messages", f"M-{rel_mid}", "--dry-run", "--json"]),
+            cfg,
+            caller="ses_desk",
+            read_desk_page=lambda _h: "Desk standing instructions.",
+            conversation=lambda _c, progs: (dry_programs.append(list(progs)), "")[1],
+            env=_env("ses_desk"),
+            desk=desk,
+        )
+        assert rc_dry == 0, capsys.readouterr()
+        dry = json.loads(capsys.readouterr().out)
+        assert [it["program"] for it in dry["items"]] == ["[ap:PRGOPN]", "[ap:PRGOPN]"]
+        assert dry_programs == [["[ap:PRGOPN]"]]
+
+        live_programs: list[list[str]] = []
+        rc_run = oc_desk.cmd_run(
+            parser.parse_args(
+                ["run", "--from-messages", f"M-{rel_mid}", "--run-id", "DK-20261222-000102", "--json"]
+            ),
+            cfg,
+            caller="ses_desk",
+            read_desk_page=lambda _h: "Desk standing instructions.",
+            conversation=lambda _c, progs: (live_programs.append(list(progs)), "")[1],
+            engine="opencode",
+            catalog=_CATALOG,
+            env=_env("ses_desk"),
+            now=300.0,
+            desk=desk,
+        )
+        assert rc_run == 0, capsys.readouterr()
+        capsys.readouterr()
+        assert live_programs == [["[ap:PRGOPN]"]]
+    finally:
+        store.close()
+
+
+def test_desk_program_ownership_explicit_draft_program_override(tmp_path, monkeypatch, capsys):
+    """[ap:M1BO23] rev 2 test 5: explicit draft program: still overrides freestanding sender in cmd_rule."""
+    store, room, desk, cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch, "ses_prog_override")
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses_primary", env=_env("ses_primary"), now_ms=1000)
+        desk.set_mode("[ap:PRGOPN]", bar=[1], grill_mode="required", caller="ses_primary", env=_env("ses_primary"), now_ms=1001)
+
+        mid = _insert_passed_message(
+            store,
+            key="ask:prog-own:override",
+            kind="ask",
+            sender="ses_asker",
+            to="role:desk",
+            passed_to="ses_desk",
+            passed_seq=1,
+        )
+        run = desk.start_run(
+            "ses_desk",
+            [mid],
+            run_id="DK-20261222-000103",
+            engine="opencode",
+            requested_model="openai/gpt-6-sol",
+            env=_env("ses_desk"),
+            catalog=_CATALOG,
+            now=300.0,
+        )
+        w_sid = run["desk_session"]
+        draft_path = _write_draft(
+            tmp_path,
+            "override-program.yaml",
+            _draft_payload(outcome="decided", program="[ap:PRGOPN]", root_message_id=mid),
+        )
+        parser = oc_desk.build_parser()
+        rc = oc_desk.cmd_rule(
+            parser.parse_args(
+                [
+                    "rule",
+                    "--run",
+                    "DK-20261222-000103",
+                    "--root",
+                    f"M-{mid}",
+                    "--file",
+                    str(draft_path),
+                    "--deliver",
+                    "to-program",
+                    "--json",
+                ]
+            ),
+            cfg,
+            caller=w_sid,
+            ingest=lambda _c: {"ok": True},
+            env=_env(w_sid),
+            now=310.0,
+            desk=desk,
+        )
+        assert rc == 0, capsys.readouterr()
+        out = json.loads(capsys.readouterr().out)
+        assert out["created"] is True
+        assert out["deliver"] == "to-program"
+        stored = room.desk_ruling(out["ruling"])["data"]
+        assert stored["bar"] == [1]
+        assert stored["grill"]["mode"] == "required"
+        assert stored["item"]["program"] == "[ap:PRGOPN]"
+        row_prog = store.read(
+            "SELECT program_ap FROM desk_rulings WHERE ruling_id = ?",
+            (out["ruling"],),
+        )[0]["program_ap"]
+        assert row_prog == "[ap:PRGOPN]"
+        sent = room.message(out["message_id"])["data"]
+        assert sent["to"] == "program:[ap:PRGOPN]"
+    finally:
+        store.close()
