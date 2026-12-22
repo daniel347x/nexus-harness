@@ -43,7 +43,7 @@ Missing or partial segmentation is reported as `segmentation_not_recorded`. An i
 
 Views may link a message to its native input through `engine_turn_id` and the admitted native-id relationship; a missing link stays unknown and never removes otherwise qualifying message evidence. Pre-C7 V4 attribution remains a read-only `archival-legacy` corpus. A model-classified note span is not newly promoted into L1.
 
-`memory/manager_turns.py` reads reduced History from `archive.sqlite3` read-only, plus the newer live sources named by `Room.open_sessions` and their recorded transcript paths. Pure `claude_records` and `agy_records` decode content. There is no global transcript scan or live-state reading from History.
+`memory/manager_turns.py` reads reduced History from `archive.sqlite3` read-only, plus the newer live sources named by `Room.running_sessions` and their recorded transcript paths. Pure `claude_records` and `agy_records` decode content. There is no global transcript scan or live-state reading from History.
 
 L2's program filtering uses `Room.programs` roots, never a title/tag classifier. L3 uses structural filenames for cards, roots and HTML reports; unassociated pages stay pages with unknown authorship rather than acquiring an inferred authority.
 

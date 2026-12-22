@@ -76,7 +76,7 @@ or after a gap of an hour or more.
 | **`sessions`** `claude_processes`, `agy_processes` | count | `procs.claude.n`, `procs.agy.n` |
 | `sessions.claude_host_children` | count | native Claude processes whose parent is the host core (processes adopted after a warm restart are not) |
 | `sessions.claude_host_held`, `claude_host_running` | count | `load.sessions_held` / `sessions_running` in the host's health: sessions the core holds, and those whose native process runs (null on a host started before this count) |
-| `sessions.opencode_active` | count | `Room.open_sessions(engine="opencode", live=False)` (open OpenCode sessions from Room, zero `GET /api/session/active` probe) |
+| `sessions.opencode_active` | count | `Room.running_sessions(engine="opencode", live=False)` (recorded running OpenCode sessions from Room, zero `GET /api/session/active` probe) |
 | **`sampler`** `source` | commit | the published snapshot the sample ran from |
 | `sampler.start_lag_ms` | ms | from the timer's :30 slot to the sampler's first line of Python, launcher included (normally about 0.3 s) |
 | `sampler.wall_ms` | ms | from the sampler's first line of Python to the record |
