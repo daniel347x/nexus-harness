@@ -1,4 +1,4 @@
-/* Read Aloud's document foundation. No page loads this yet; no DOM, player or shell ownership lives here.
+/* Read Aloud's document foundation. Loaded by m.html and sessions.html (not index.html or glimpse.html); no DOM, player or shell ownership lives here.
  * section(text) is synchronous. prepare({identity, text}) adds content-addressed keys and a device cache,
  * then returns without waiting for its .titled promise. Only titles/covers change when that promise settles.
  * Offsets, hashes and section text all use LF-normalized Markdown. Identity is the caller's stable document

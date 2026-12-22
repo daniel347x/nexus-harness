@@ -1241,7 +1241,7 @@
     //   id=opc-read-aloud@desktopV2ReadAloud,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
     //   kind=ast,
-    //   comment=Bridges desktop V2 Conversation and Rounds clicks onto the shared opcReadAloud player. Today sends contextQuery only for OpenCode or sameHostManager Claude (null otherwise, 400 on Neon), keys conversation as bare uuid, passes time as ISO string instead of epoch seconds, falls back to Rounds excerpt, and omits playlist/next.,
+    //   comment=Bridges desktop V2 Conversation and Rounds clicks onto the shared opcReadAloud player. Today sends contextQuery {backend:'opencode', id:sid} for OpenCode and {backend, targetRef:state.target} when sameHostManager matches the selected live host Manager (checking curSid===sid and targetRef===state.target, including Neon which /context 400s; other non-OpenCode cases send null; /item 400s all Neon), keys conversation as bare uuid, passes time as ISO string instead of epoch seconds, falls back to Rounds excerpt, and omits playlist/next.,
     // ]
     function desktopV2ReadAloud(turnOrItem) {
       if (!globalThis.opcReadAloud?.open || !turnOrItem) return false;
