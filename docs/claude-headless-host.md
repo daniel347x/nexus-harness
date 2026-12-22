@@ -28,7 +28,7 @@ The host owns **process supervision and framed local IPC only**:
 | What changed or what you need | What to do |
 |---|---|
 | Host Python code | `bash scripts/oc.sh claude_restart` (synchronous warm restart; adopts live channel generations, answers from the ready pipe, no quiet window or Manager end-turn wait). |
-| Everyday-close active Claude/Neon sessions whose `sessions.owes_work` is false | `bash scripts/oc.sh claude_restart --close-covered` (reads `Room.active_sessions`, so idle-parked seats are never touched; closes through the everyday-close door `oc_seat.park_session`; never restarts the host). |
+| Stop recorded running Claude/Neon sessions with no owed work | `bash scripts/oc.sh claude_restart --close-covered` (reads `Room.running_sessions` and `Room.session_owes_work`, delegates to `oc_seat.stop_session` and reports `closed`, `kept` and `failed`; never restarts the host). |
 | Reclaim `host.sqlite3` space offline | `bash scripts/oc.sh claude_restart --compact-store [--warm] [--host-already-stopped]`. |
 | Inspect restart history | `bash scripts/oc.sh claude_restart --status <ID>` or `--operations [--all] [--json]`. |
 | Select another Claude Max login for new work | `bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]` (routes strictly through live host `use_account`; immediate, no host restart). |
@@ -344,7 +344,7 @@ the restart owner fires one non-blocking topmost Windows pop-up (`powershell.exe
 # Synchronous warm host restart (adopts live channel generations; waits for instance notify):
 bash scripts/oc.sh claude_restart
 
-# Close open Claude/Antigravity sessions whose core sessions.owes_work is false (Unit 2 I-8):
+# Stop recorded running Claude/Antigravity sessions whose Room.session_owes_work is false:
 bash scripts/oc.sh claude_restart --close-covered
 
 # Offline host.sqlite3 compaction (optionally followed by --warm restart):
