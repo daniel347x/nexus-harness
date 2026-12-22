@@ -90,6 +90,151 @@ def test_systemctl_acts_run_through_sudo_n_reads_stay_unprivileged(tmp_path):
     assert any(c.startswith("show ") for c in ctl_calls) and any(c.startswith("status ") for c in ctl_calls)
 
 
+def _install_tee_chmod_stubs(bin_dir: Path, target: str, staged_unit: Path) -> None:
+    """Stub `tee` and `chmod` behind `_sudo_env`'s `sudo` stub so install tests never touch `/etc`."""
+    fake_tee = bin_dir / "tee"
+    fake_tee.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"[ \"$#\" -eq 1 ] && [ \"$1\" = {target!r} ] || exit 65\n"
+        "umask 077\n"
+        f"PATH=/usr/bin:/bin tee {str(staged_unit)!r}\n",
+        encoding="utf-8",
+    )
+    fake_tee.chmod(0o755)
+
+    fake_chmod = bin_dir / "chmod"
+    fake_chmod.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"[ \"$#\" -eq 2 ] && [ \"$2\" = {target!r} ] || exit 66\n"
+        f"PATH=/usr/bin:/bin chmod \"$1\" {str(staged_unit)!r}\n",
+        encoding="utf-8",
+    )
+    fake_chmod.chmod(0o755)
+
+
+def test_default_install_writes_and_enables_through_sudo_n_as_calling_user(tmp_path):
+    """Default `install` renders the calling user's fields and writes 0644 + runs systemctl through `sudo -n` ([ap:KHJSJP] item 2)."""
+    env, sudo_log = _sudo_env(tmp_path)
+    target = "/etc/systemd/system/oc-payload-proxy.service"
+    staged_unit = tmp_path / "installed-unit.service"
+    _install_tee_chmod_stubs(tmp_path / "sudo-bin", target, staged_unit)
+
+    ctl_log = tmp_path / "ctl.log"
+    fake_ctl = tmp_path / "systemctl"
+    fake_ctl.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$*\" >> {str(ctl_log)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_ctl.chmod(0o755)
+
+    done = subprocess.run(
+        ["bash", str(PROXY_SH), "install", "--systemctl", str(fake_ctl)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout == f"installed {target}\n"
+    assert _sudo_calls(sudo_log) == [
+        f"-n tee {target}",
+        f"-n chmod 0644 {target}",
+        f"-n {fake_ctl} daemon-reload",
+        f"-n {fake_ctl} enable oc-payload-proxy.service",
+    ]
+    assert ctl_log.read_text(encoding="utf-8").splitlines() == [
+        "daemon-reload",
+        "enable oc-payload-proxy.service",
+    ]
+    assert staged_unit.is_file()
+    assert (staged_unit.stat().st_mode & 0o777) == 0o644
+
+    unit_text = staged_unit.read_text(encoding="utf-8")
+    pw = pwd.getpwuid(os.getuid())
+    assert f"User={pw.pw_name}\n" in unit_text
+    assert f"Environment=HOME={pw.pw_dir}\n" in unit_text
+    assert "Environment=PATH=" in unit_text
+    assert "ExecStart=/usr/bin/python3 " in unit_text
+    assert "memory_cap_host.py" in unit_text
+    assert "oc_payload_proxy.py supervise" in unit_text
+    assert "WantedBy=multi-user.target\n" in unit_text
+
+
+def test_install_unit_dir_and_no_systemctl_preserve_ordinary_write_and_flag_behavior(tmp_path):
+    """`--unit-dir` stays an ordinary write by the calling user (no sudo for the file), and `--no-systemctl` skips systemctl."""
+    case1 = tmp_path / "case1"
+    case1.mkdir()
+    env1, sudo_log1 = _sudo_env(case1)
+    unit_dir1 = case1 / "custom-units"
+    done1 = subprocess.run(
+        ["bash", str(PROXY_SH), "install", "--unit-dir", str(unit_dir1), "--no-systemctl"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env1,
+    )
+    assert done1.returncode == 0, done1.stdout + done1.stderr
+    assert _sudo_calls(sudo_log1) == []
+    assert (unit_dir1 / "oc-payload-proxy.service").is_file()
+
+    case2 = tmp_path / "case2"
+    case2.mkdir()
+    env2, sudo_log2 = _sudo_env(case2)
+    unit_dir2 = case2 / "custom-units"
+    ctl_log2 = case2 / "ctl.log"
+    fake_ctl2 = case2 / "systemctl"
+    fake_ctl2.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$*\" >> {str(ctl_log2)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_ctl2.chmod(0o755)
+    done2 = subprocess.run(
+        ["bash", str(PROXY_SH), "install", "--unit-dir", str(unit_dir2), "--systemctl", str(fake_ctl2)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env2,
+    )
+    assert done2.returncode == 0, done2.stdout + done2.stderr
+    assert (unit_dir2 / "oc-payload-proxy.service").is_file()
+    assert _sudo_calls(sudo_log2) == [
+        f"-n {fake_ctl2} daemon-reload",
+        f"-n {fake_ctl2} enable oc-payload-proxy.service",
+    ]
+    assert ctl_log2.read_text(encoding="utf-8").splitlines() == [
+        "daemon-reload",
+        "enable oc-payload-proxy.service",
+    ]
+
+    case3 = tmp_path / "case3"
+    case3.mkdir()
+    env3, sudo_log3 = _sudo_env(case3)
+    target = "/etc/systemd/system/oc-payload-proxy.service"
+    staged3 = case3 / "staged-unit.service"
+    _install_tee_chmod_stubs(case3 / "sudo-bin", target, staged3)
+    done3 = subprocess.run(
+        ["bash", str(PROXY_SH), "install", "--no-systemctl"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env3,
+    )
+    assert done3.returncode == 0, done3.stdout + done3.stderr
+    assert done3.stdout == f"installed {target}\n"
+    assert _sudo_calls(sudo_log3) == [
+        f"-n tee {target}",
+        f"-n chmod 0644 {target}",
+    ]
+    assert staged3.is_file()
+    assert (staged3.stat().st_mode & 0o777) == 0o644
+
+
 def test_systemd_unit_no_pid_files_ss_or_env_overrides(tmp_path):
     """Installer writes a clean Type=notify-reload system unit with User=/Environment= and zero legacy shell plumbing."""
     unit_dir = tmp_path / "systemd-system"
