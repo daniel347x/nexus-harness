@@ -40,7 +40,7 @@ flowchart TB
     ACC_R --> CRST
     MGRS & STND --> DB
     CRST & CBOOT --> HOST & DB
-    CATCH["oc_away.launch_writer (shared loop; pre-M1 admission refusal moves on via oc_seat._WALK_ADMISSION_REFUSAL_CODES)<br/>record writer: quick-neon-xhigh then quick-sol61-xhigh<br/>Dan's writer: quick-opus56-xhigh then quick-neon-xhigh (never GPT)<br/>existing chooser + live background/start/quota gates<br/>prepare_launch_inputs(mode=quick) + dispatch_two_tx<br/>role catch-up · row MGR_TOOL.catch_up · programless<br/>check_in_s=3600 · close_on_done=1 · no primary ring"] --> HOST & DB
+    CATCH["oc_away.launch_writer (shared loop; pre-M1 admission refusal moves on via oc_seat._WALK_ADMISSION_REFUSAL_CODES)<br/>record writer: quick-neon-xhigh then quick-sol61-xhigh<br/>Dan's writer: quick-opus56-xhigh then quick-neon-xhigh (never GPT)<br/>existing chooser + live start/quota gates<br/>prepare_launch_inputs(mode=quick) + dispatch_two_tx<br/>role catch-up · row MGR_TOOL.catch_up · programless<br/>check_in_s=3600 · close_on_done=1 · no primary ring"] --> HOST & DB
     CLOSE["App Close / seat close / Room close / dedicated close APIs<br/>explicit_close=True"] --> STOP["shared stop_session -> admitted mark_stopped<br/>_record_stop writes explicit_closed once; X22 unchanged"]
     PAGE["session close: page and badge projection reported first"] --> LABEL["Room.session_by_label: exact NNN-x"] --> CLOSE
     STOP --> DB

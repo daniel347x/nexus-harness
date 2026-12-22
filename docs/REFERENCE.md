@@ -287,8 +287,8 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
 ## The codebook row of a seat (`--row`)
 
 A start can record the codebook row the session fills (`sessions.row` in `engine.sqlite3`). The closed code list is
-`config/allocator-providers.json` `background_work.rows`; run `oc.sh seat rows` (`--json` for JSON) to print every
-declared code and its foreground/background flag. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
+`config/allocator-providers.json` `rows`; run `oc.sh seat rows` (`--json` for JSON) to print every
+declared code. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
 `quick --fork-self` and `oc_quick` sets it explicitly (e.g. `--row RESEARCH.measure`); an unknown code is refused
 before anything starts. `oc.sh room` (`Room.session`) reads the stored row and role across OpenCode, Claude and
 Antigravity.
@@ -332,9 +332,9 @@ Native Claude forks keep their base's login and monthly/annual credential route 
 parent-affinity rule, not the allocator's new-work default. Fresh work keeps that default.
 
 **Owned Claude base warmth.** `oc.sh base_warm` reads `Room.warm_bases`, Claude program-seat holders and
-their waiting rings. An open Claude session is retained by an active horizon or waiting rings on its held
-program seat, unless released or its program is sealed. A close request also stops retention; only a sealed program
-stops it through the program-lifecycle check, not done or halted stance. The default explicit horizon is eight hours.
+their waiting rings. A recorded running, non-purged Claude session is retained by an active horizon or waiting rings
+on its held program seat, unless released or its program is sealed. Only a sealed program stops retention through the
+program-lifecycle check, not done or halted stance. The default explicit horizon is eight hours.
 When due, the warmer sends one keyed queued Mail notice as `job:oc-base-warm`, not a direct native call.
 It skips an existing waiting/passing warm notice, a warm notice created within 50 minutes, or a completed-call
 `context_at` within 50 minutes; null `context_at` does not skip. `oc.sh base_warm release SESSION` stays off
@@ -369,7 +369,7 @@ changes need no service restart; installed plugin/config changes still use the e
   not content-addressed reuse. The command does not parse or render the resource grammar: the assigned map,
   SkyView and material order and the base's actual reading Result remain distinct. Full automatic rendering and
   item-error parity remain required features, not effects of a successful create ([ap:MCC7MG], [ap:QBMHEQ]).
-  Use `oc.sh seat list --program "[ap:PROG]" --role base` for the open Room inventory.
+  Use `oc.sh seat list --program "[ap:PROG]" --role base` for the recorded running Room inventory.
   `fork --base ACTUAL_BASE_SESSION_ID --socket "[ap:S]"` assigns a new job to the copied conversation; its
   first input names the base, role, job socket and recorded program, not the full job briefing. The socket supplies
   that authority. Add `--keep-open` when later assignments to the fork are intended. Read the base's Result before
@@ -580,7 +580,7 @@ when present; a running row shows the open Owed count. Compact selection keeps t
 programs and collapses idle jobs/sessions into omission counts; `--all` lifts display caps within the selected window,
 not all history. Starred programs needing attention beyond the window get a separate line.
 
-Session inventory comes through `Room.open_sessions` and paged `Room.sessions_overlapping`, with explicit recorded
+Session inventory comes through `Room.running_sessions` and paged `Room.sessions_overlapping`, with explicit recorded
 session lookups and program-seat reads when needed. `Room.programs` / `Room.program`, `ProgramCards.load`
 and `Room.marks` supply program lifecycle, canonical card/Owed/report and star facts. History supplies labelled
 archived program units, including eligible fully trimmed rows marked `📦 trimmed (in History)`. This is not a
@@ -1106,17 +1106,20 @@ chronological created-ascending); `--tab` names the target Workflowy tab (defaul
 push; `--show-tools` includes one-line tool-call markers in session tails.
 **All three backends:** Claude Code (`cc-…`), OpenCode (`ses_…`) and Antigravity/Neon (`agy-…`) sessions appear wherever
 `oc.sh view` lists sessions. `Room` supplies title and ownership links (program, socket, parent).
-Its `shows` is a display projection, not a lifecycle enum: a gone process wins; an observed `running`,
+Its `shows` is a display projection, not a lifecycle enum: a gone process shows `done` only with a recorded
+`done` stop and `ended_by_act`, otherwise `gone`. For a non-gone process, an observed `running`,
 `prompt open` or `waiting (requires action)` turn keeps that wording, followed by `not known`,
 then `waiting on WAKE` for a recorded ring. Otherwise a known turn projects `idle`, or `no prompt open`
 on Neon; the result is null when no turn or ring supplies a shown state.
-`passing_since`, `refused`, `last_stop` and `close_requested` are separate overlays, not aliases for `shows`; `last_stop` stays the covering stop record, not the stop-receipt history (`Room.stop_receipt` / `Room.stop_receipts`);
+`passing_since`, `refused` and `last_stop` are separate overlays, not aliases for `shows`;
+stored `live_state`, `ended_by_act`, `explicit_closed` and the separate `purge_state` remain distinct.
+`last_stop` stays the covering stop record, not the stop-receipt history (`Room.stop_receipt` / `Room.stop_receipts`);
 each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
 `oc.sh peek --sid cc-…` selects a live or historical branch from recorded Room facts;
 it does not fall back to History after a live read error. `--original` requests the verified full
 original on the historical branch; a missing or unsupported original is an explicit failure,
 not a reduced-copy fallback. `--sid` also accepts History's `claude:cc-…` / `opencode:ses_…` keys.
-`oc.sh search` selects unclosed Room sessions by default, a paged overlap window with `--since`,
+`oc.sh search` selects recorded running Room sessions by default, a paged overlap window with `--since`,
 or exact/prefix Room identities with `--sid`, then adds matching labelled History metadata rows not
 already selected from Room. Its History time filter uses last activity, not the Room overlap predicate.
 The recorded engine and copy branch select the reader; unreadable copies and History errors are named.
@@ -1371,7 +1374,7 @@ oc.sh checkin [--until TIME] [--json]
   deadline with `returned_why='covered'` until the next arrival (`X3` re-arms on claim). Worker and helper deadlines
   route through the shared supervisor router (open parent or current program seat, with existing fallback) and re-arm
   still-owed subjects when the supervisor covers the report or closes.
-- `oc.sh room` (`Room.open_sessions`, `Room.messages`, `Room.program`) replaces retired background-wait listings and
+- `oc.sh room` (`Room.running_sessions`, `Room.messages`, `Room.program`) replaces retired background-wait listings and
   separate doorbell commands.
 
 Fresh Neon workers use the same seat commands: `oc.sh seat quick --agent quick-neon-xhigh --socket "[ap:JOB]"
@@ -1402,24 +1405,24 @@ Destination 2 retires the separate `#mgr-watch` role, background timer shells, c
 `oc.sh inbox_agent` (`scripts/oc_inbox_agent.py`) is the Destination 2 client for `role:inbox`, built strictly on `engine.sqlite3` via `Room` and F6 `Desk.record_inbox_relay` (zero private `log.jsonl`, zero `state.json`, zero Switchboard watches, zero `B0007.N` prose batch replies, and zero private delivery table). Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08PJ3].
 
 - **Kept verbs (6):**
-  - `oc.sh inbox_agent status [--json]`: reads `Room.seat('role:inbox')`, `Room.session(holder)` I-9 process state, and optional display-only `Room.deadline(holder)` (exit `0` alive, `3` not known, `4` gone or `close_requested`, `5` no holder).
+  - `oc.sh inbox_agent status [--json]`: reads `Room.seat('role:inbox')`, `Room.session(holder)` I-9 process state, and optional display-only `Room.deadline(holder)` (exit `5` with no holder; otherwise `4` if purged or gone without `ended_by_act`; otherwise `0` if recorded stopped or alive, or `3` if process state is not known).
   - `oc.sh inbox_agent beat [--json]`: verifies via I-3 (`check_caller` + `holds(..., 'role:inbox')`) that the attested caller holds `role:inbox` (refuses `--session`).
   - `oc.sh inbox_agent show M-‹n› [--json]`: reads one message row via `Room.message(n)`.
   - `oc.sh inbox_agent queue [--json]`: bounded keyset `Room.messages(to='role:inbox', state=..., after_id=..., limit=50)` loop over `('waiting', 'passed', 'not known')` in one read snapshot.
   - `oc.sh inbox_agent log [--since SPEC] [--limit N] [--window T] [--publish --parent "[ap:CORE]"] [-v] [--json]`: newest-first `Room.messages(to='role:inbox', ...)` across all five recorded message states: waiting, passing, passed, not known and returned. `--window T` selects one exact recorded `at:T` wake, accepting epoch seconds or ISO-8601 with an optional `at:` prefix; textually different timestamps are not normalized to one wake. It does not expand a time range or schedule a batch. `--since SPEC` filters `created_at` strictly after its parsed cutoff; `--limit N` returns at most N rows, default 50 and maximum 500. `--publish --parent "[ap:CORE]"` captures the rendered Room answer via `oc_view.WorkflowyHTTP`.
   - `oc.sh inbox_agent relay --to desk|primary --items M-‹a›[,M-‹b›...] [--file PATH] --key KEY [--json]`: transfers passed `role:inbox` items to `role:desk` or `role:primary` through F6 `Desk.record_inbox_relay` in one `("desk", "state")` transaction.
-- **Five-minute Desk intake flow:** routine program replies and bare `oc.sh steer --manager` sends arrive at `role:inbox`; explicit `--manager desk` goes to `role:desk`, and `--manager primary` goes straight to `role:primary`. `oc.sh inbox_agent relay` moves selected items into `role:desk` (or `role:primary`) with structured `desk_relays` custody; `role:desk` dispatches fresh `desk-run` sessions via `oc.sh desk run --from-messages M-‹a› …` (`U2-P5` + `X8`), and asks are answered with `oc.sh room answer M-‹n› --file F` (see [memory.md](memory.md)). `oc.sh desk rule` (`Desk.commit_ruling`) refuses `--deliver answer` with `ask_sender_closed` before allocating a ruling when an ask's sender has close requested (surfacing explicit `--deliver to-program | to-manager | recorded` choices), admits `--deliver recorded` without `--answer-found` when no active answer exists and the ask sender is closed (with `NULL` answer/found/ruling IDs and zero manufactured messages, moving `Room.ask_obligation` to `recorded_sender_closed`), and returns read-only `recipient_disposition` (`Room.recipient_disposition(..., live=False, tx=tx)`) on explicit `--deliver to-program`.
+- **Five-minute Desk intake flow:** routine program replies and bare `oc.sh steer --manager` sends arrive at `role:inbox`; explicit `--manager desk` goes to `role:desk`, and `--manager primary` goes straight to `role:primary`. `oc.sh inbox_agent relay` moves selected items into `role:desk` (or `role:primary`) with structured `desk_relays` custody; `role:desk` dispatches fresh `desk-run` sessions via `oc.sh desk run --from-messages M-‹a› …` (`U2-P5` + `X8`), and asks are answered with `oc.sh room answer M-‹n› --file F` (see [memory.md](memory.md)). `oc.sh desk rule` (`Desk.commit_ruling`) permits answers to running or stopped askers; a purged sender refuses `--deliver answer` with `ask_sender_deleted` before ruling allocation, retaining the explicit `--deliver to-program | to-manager | recorded` choices. With no active answer, `--deliver recorded` without `--answer-found` admits a purged sender or a sender with no session row, recording `NULL` `answer_message_id`, `found_answer_id` and `ruling_message_id` without manufacturing a message; `Room.ask_obligation` projects `recorded_sender_deleted`. Session-sent unanswered asks otherwise still require an active answer. Explicit `--deliver to-program` retains read-only `recipient_disposition` (`Room.recipient_disposition(..., live=False, tx=tx)`).
 - **Lifecycle and completion rings:** standing-seat lifecycle (`holder`, `hand-over`, `recover`, `stop`, `wait-on`, `check-in`) belongs to `oc.sh standing` below. Program completion wakes use `oc.sh ring --on M-‹n›` and `oc.sh card --‹outcome› --covers M-‹n›` rather than Switchboard watches (see [conductor-return-loop.md](conductor-return-loop.md)).
 
 ## Standing agent seats and recovery
 
 > Reconciled against joined `O1` (`scripts/oc_standing.py`, `oc-standing-recover.{service,timer}`, `oc-check-in.{service,timer}`), `O2` (`scripts/oc_managers.py`), `O9` (`scripts/oc_tripwire.py`), and Unit 4 (`scripts/oc_engine.py`, `scripts/engine/capture.py`) at `d2/part2 @ c0d11e6e1` (active Unit 4 Chain 1 seam on `oc_engine.py` and `windows_duties.py`).
 
-The primary, inbox, desk and allocator are the four standing roles declared in `config/standing_roles.toml` (`scripts/oc_standing.py`, Unit 8 `O1`). All live standing state lives in `engine.sqlite3` via `Room`, core `sessions`/`messages` writers, `operations` stand-down (`N-1`) and program-wait (`N-2`) tables, F5 deadlines, Unit 6 `choose_seat` / `background_seat_policy` (Neon is forbidden for declared background work in `config/allocator-providers.json` `background_work`, including direct `--agent` and `--to agy-…` overrides; the human primary Manager is adopted, not started as a background role), and U2-P5 start/close helpers. Launch instructions for inbox, Desk and allocator require a no-argument `context_status` call after the initial `oc.sh checkin` and between batches during a long pass. At the reported target, the holder finishes the coherent item, covers only handled inputs and uses `oc.sh standing hand-over ROLE --carry FILE` before another batch. This is existing self-handover advice, not automatic context eviction; the primary and existing recovery and cutoff rules are unchanged.
+The primary, inbox, desk and allocator are the four standing roles declared in `config/standing_roles.toml` (`scripts/oc_standing.py`, Unit 8 `O1`). All live standing state lives in `engine.sqlite3` via `Room`, core `sessions`/`messages` writers, `operations` stand-down (`N-1`) and program-wait (`N-2`) tables, F5 deadlines, Unit 6 `choose_seat`, and U2-P5 start/close helpers. Launch instructions for inbox, Desk and allocator require a no-argument `context_status` call after the initial `oc.sh checkin` and between batches during a long pass. At the reported target, the holder finishes the coherent item, covers only handled inputs and uses `oc.sh standing hand-over ROLE --carry FILE` before another batch. This is existing self-handover advice, not automatic context eviction; the primary and existing recovery and cutoff rules are unchanged.
 
 - **Kept `oc.sh standing` verbs (6):**
   - `oc.sh standing holder [ROLE] [--json]`: shows current holder(s) for `primary`, `inbox`, `desk`, `allocator` with seat number, session, deadline, and stand-down facts.
-  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`, refusing Neon for declared background work), closes the outgoing holder atomically (`handoff_close_outgoing=True`) and stops its engine via I-8.
+  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`), closes the outgoing holder atomically (`handoff_close_outgoing=True`) and stops its engine via I-8.
   - `oc.sh standing recover [--role ROLE] [--dry-run] [--json]`: evaluates and recovers eligible dead/unseated recoverable roles (`inbox`, `desk`, `allocator`); sole scheduled owner is `job:oc-standing-recover` (`oc-standing-recover.{service,timer}`). Stopped roles carrying a matching seat-number stand-down are left alone.
   - `oc.sh standing stop ROLE [--json]`: closes the current holder of a recoverable role (`inbox`, `desk`, `allocator`) and records a seat-number-scoped stand-down (`N-1`).
   - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: sets, clears (`--clear`), or lists Dan-waits-on marks (`N-2`, `operations.program_waits`, `role:primary` writes; displayed on `oc.sh managers`'s `Dan waits on:` line; preserved across lead `--done` `F8 X5` and non-primary auto/lead seals so `role:inbox` sees it at the 5-minute `X14` boundary, and cleared only by `role:primary` `--clear` or `role:primary`/`app:*` `F8 X7` seal).
@@ -1897,7 +1900,7 @@ no native starts or zero-duration measurements are invented. Claude JSONL usage 
 remain available through the independent `usage_db_phases` reader.
 Method for OpenCode timing: [ap:H8JUSO] §2.
 
-**Neon (Antigravity)** sessions come from `Room` like the other two backends (`Room.open_sessions`, `Room.session`),
+**Neon (Antigravity)** sessions come from `Room` like the other two backends (`Room.running_sessions`, `Room.session` and paged `Room.sessions_born`),
 with their transcripts decoded read-only through `agy_records` at the recorded transcript path. Antigravity transcript
 rows carry creation timestamps without split wait/thinking/writing clocks, so model time stays in **other**
 (`agy_model_unsplit`); a session with no hook/transcript records reports unavailable, and an unfinished tool call stays
@@ -1946,22 +1949,11 @@ live owners rather than restating them here: veto seat [ap:QBVKQP], Tower [ap:3O
 and optimizer/remediation manual [ap:3XGMY1] §6. Code: `scripts/oc_optimizer.py`.
 
 `oc.sh optimizer resume "[ap:ROOT]" --session ID --mode tower|veto [--socket "[ap:PARENT]"] [--note-file F]`
-continues an open Tower or veto session in that program with its expected row. It writes the new socket with the
+assigns a running or stopped Tower or veto session in that program with its expected row. It writes the new socket with the
 same `compose_prompt` a start uses, so the architecture paragraph and `SkyView:` line come from code, then sends
-the socket through Core Mail with steering delivery. A close-requested session refuses; start a fresh seat.
+the socket through Core Mail with steering delivery. A purged session refuses; start a fresh seat.
 For both start and resume, `--socket "[ap:PARENT]"` is required when Room.program has no recorded `notes_ap`;
 otherwise that recorded pointer supplies the parent. Supply an actual permitted parent, never an inferred one.
-
-`background_seat_policy` enforces Dan's Neon background exclusion independently of posture and editable or
-cached ladders for the inbox, allocator, watch, non-Desk memory seats, engine daily pass,
-boom finder, sealed writers and background/tool-mode helpers of those excluded roles, with every classification declared in
-`config/allocator-providers.json` `background_work`; other model families remain subject only to their existing rules.
-Boom answerers (`MGR_TOOL.boom`, `oc_view.answer`) and wall-clock optimizers,
-Towers, vetoes, and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`, `ANALYST.veto`) are allowed on Neon again (Dan, 2026-12-11;
-both sides of the Tower may run on Neon), counted as host `job` sessions by `oc.sh neon_switch quiet`/`drain` and
-skipped to the next open rung whenever the H2 start gate is closed.
-Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
-Conductors and Dan's own Manager conversation are not banned.
 
 For a Neon account switch, `oc.sh neon_switch quiet [--json]` is the machine's quiet reading (`census.agy_processes`,
 via host `health(neon_quiet=true)` with a 10 s local `/proc` fallback when the host does not answer): it checks every
@@ -1976,9 +1968,8 @@ exists. Full switch control
 
 - `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--agent A] [--dry-run]`:
   enforces core program-authority preflight (`program:[ap:P]`, `role:primary`, or attested open non-legacy `desk-run`;
-  standing `role:desk` excluded), reads Neon background admission solely through
-  `background_seat_policy.neon_allowed`, checks `engine.neon_gate.require_open` before socket capture when Neon is
-  allowed, and selects a seat through `oc_seat_posture.choose_seat(..., prefer_quick=True)` over `wallclock_optimizers`
+  standing `role:desk` excluded), checks `engine.neon_gate.require_open` before socket capture,
+  and selects a seat through `oc_seat_posture.choose_seat(..., prefer_quick=True)` over `wallclock_optimizers`
   (`clock`/`tower`) or `side_channel_veto` (`veto`); refuses exit 3 with zero socket written when the ladder is absent
   (`unmapped_role`) or exhausted (`ladder_exhausted`). In `clock` mode (default), refuses while an unreleased
   `ANALYST.wallclock` pass runs (exit 2), clears an active skip (`skip_clear`), builds the digest, writes
@@ -1994,8 +1985,8 @@ exists. Full switch control
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none [--why-file F]`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--all] [--json]`:
   appends declarations (`done`, `skip`, `skip_clear`, `release`) to `optimizer_passes` in `engine.sqlite3` via
-  `engine.optimizer.store.record_pass_event` and reads declarations plus open `ANALYST.{wallclock,tower,veto}` sessions
-  strictly through `Room` (`optimizer_passes`, `optimizer_program_summary`, `open_sessions`). Per-program clock passes
+  `engine.optimizer.store.record_pass_event` and reads declarations plus recorded running `ANALYST.{wallclock,tower,veto}` sessions
+  strictly through `Room` (`optimizer_passes`, `optimizer_program_summary`, `running_sessions`). Per-program clock passes
   (`ANALYST.wallclock`) call `done` then `oc.sh card --done --covers M-‹n› --close`; Towers, vetoes, and programless
   once-overs never call `done` (refused `no_authority`). Declarations (`next_at`, `skip`) are display-only and drive no
   doorbell or schedule; `release` frees the per-program clock-pass slot without cancelling the session.
@@ -2013,12 +2004,11 @@ exists. Full switch control
   underlying records when the labels misdescribe actual workers. Complete question-wait and
   audit-gating measurements remain required; this digest supplies no dedicated fields for them.
 - `once-over [--dry-run]`: the scheduled cross-program once-over tick (`ExecStart` of `oc-optimizer.service`, attested
-  `job:oc-optimizer`): checks `Room.open_sessions()` for `started_by_job == 'job:oc-optimizer'` — exits 0 if open `< 1h`,
-  or if `>= 1h` closes the session via listed-job `sessions.request_close` + engine stop with exact recorded generation and
+  `job:oc-optimizer`): checks `Room.running_sessions()` for `started_by_job == 'job:oc-optimizer'` — exits 0 while its recorded predecessors are all younger than one hour,
+  or closes each overdue predecessor (`>= 1h`) through the shared `oc_seat.stop_session` door, retaining its reported status and engine receipt, and
   sends one act-2 `optimizer-timed-out:<sid>` notice to `role:primary`. Otherwise requires `>= 2` open `Room.programs()`,
-  resolves `role:primary`'s recorded `socket`, reads Neon background admission solely through
-  `background_seat_policy.neon_allowed` (`ANALYST.wallclock`, `oc_optimizer.fleet`) + conditional pre-capture
-  `engine.neon_gate.require_open`, chooses via `oc_seat_posture.choose_seat(..., prefer_quick=True)` on
+  resolves `role:primary`'s recorded `socket`, checks `engine.neon_gate.require_open` before socket capture,
+  chooses via `oc_seat_posture.choose_seat(..., prefer_quick=True)` on
   `wallclock_optimizers` (exiting 0 waiting with zero socket when exhausted), captures its socket beneath `role:primary`'s
   socket, and launches in-process via attested `oc_seat.cmd_quick` with `agent=None, socket=socket_ap, program=None, ladder=‹resolved SeatChoice.ladder›, row="ANALYST.wallclock"`
   (`socket_ap` is the captured pass socket; the call stamps `requested_ladder`/`requested_rung` and walks admission refusals). The once-over concludes with
@@ -2087,7 +2077,7 @@ LEVEL is low, medium, high, xhigh or max. Birth records the caller's chosen EXCL
 seeded launch requires the kind already recorded by the birth act. Resume uses the existing program.
 
 **Quick launch checks, creation order and flags (`oc.sh quick`):** everything is checked before the first write —
-The optional `--row` codebook code (`config/allocator-providers.json` `background_work.rows`),
+The optional `--row` codebook code (`config/allocator-providers.json` `rows`),
 required `--exclusions` and `--authority` or `--authority-file`, non-empty `--job` file (becomes the verbatim job note),
 `--route {fork,fresh,scouted}` (on `fork`, `--fork-from` names the Manager's own session id and
 `--before` defaults to the first message after its latest user message so the fork holds Dan's request and none of the
@@ -2139,9 +2129,7 @@ provider meter readings (not a seat-selection cache or derived-band authority). 
 selects among candidate DeepSeek subscription pools **by room left** directly from each candidate pool's live provider
 usage answer (failed or partial reads are `not known`, never free capacity), honoring `Room.allocator(program)`
 `closed_families`, `programs.excluded_families`, and the declared ladders (`alloc_ladders` / `alloc_ladder_rungs`).
-Background admission uses `background_seat_policy` (`neon_allowed` / `check_launch` over
-`config/allocator-providers.json`'s `background_work` table plus one-hop parent/fork-source `seat` and `row`, zero
-dedicated DB table). Kimi's R17 gate counts running OpenCode rows (`Room.running_sessions`) for its pool inside the start transaction against the
+Kimi's R17 gate counts running OpenCode rows (`Room.running_sessions`) for its pool inside the start transaction against the
 declared concurrency limit; stopped rows are excluded. Resuming a stopped OpenCode session rechecks the stored birth pool.
 Dan's three protections (Claude cap 50, D5 quota admission, Manager fork limit 12) are read
 from `scripts/.oc_config.json` at the start act. OpenRouter cash is closed at C7 under Dan `[ap:IS1M0D]`. See

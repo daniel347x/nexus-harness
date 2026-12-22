@@ -487,7 +487,6 @@ def test_packet_change_before_capture_never_inserts_report(world, product, monke
 
 
 def test_launch_uses_declared_order_and_exact_existing_dispatch_arguments(world, product, monkeypatch):
-    import background_seat_policy
     import oc_backend
     import oc_seat
     import oc_seat_posture
@@ -498,9 +497,9 @@ def test_launch_uses_declared_order_and_exact_existing_dispatch_arguments(world,
     def choose(**kw):
         choices.append(kw)
         assert kw["role"] == "catch-up" and kw["program"] is None and kw["exclusions"] == []
+        assert "neon_allowed" not in kw
         if kw["agent"] == "quick-neon-xhigh":
-            assert not kw["neon_allowed"]
-            raise oc_seat_posture.SeatChoiceError("Background Neon is not admitted", code="neon_forbidden_for_background")
+            raise oc_seat_posture.SeatChoiceError("Neon pool unavailable", code="pool_closed")
         return SimpleNamespace(agent="quick-sol61-xhigh", model="openai/gpt-6.1-sol",
                                variant="xhigh", ladder=None, rung=None)
     monkeypatch.setattr(oc_seat_posture, "choose_seat", choose)
@@ -1068,7 +1067,6 @@ def test_dan_writer_starts_beside_the_record_writer(world, product, monkeypatch,
 
 
 def test_dan_ladder_is_opus_then_neon_and_never_gpt(world, product, monkeypatch):
-    import background_seat_policy
     import oc_backend
     import oc_seat
     import oc_seat_posture
@@ -1077,8 +1075,6 @@ def test_dan_ladder_is_opus_then_neon_and_never_gpt(world, product, monkeypatch)
     store, room, _ = world
     assert product.DAN_WRITER_LADDER == ("quick-opus56-xhigh", "quick-neon-xhigh")
     assert all("gpt" not in a and "sol" not in a for a in product.DAN_WRITER_LADDER)
-    monkeypatch.setattr(background_seat_policy, "neon_allowed", lambda **kw: True)
-    monkeypatch.setattr(background_seat_policy, "check_launch", lambda **kw: None)
     monkeypatch.setattr(oc_seat, "prepare_launch_inputs", lambda *a, **k: {"requested_model": k["model"]})
 
     def choose(**kw):
@@ -1147,7 +1143,6 @@ def test_dan_ladder_is_opus_then_neon_and_never_gpt(world, product, monkeypatch)
 
 
 def test_record_ladder_moves_on_when_a_start_is_refused(world, product, monkeypatch):
-    import background_seat_policy
     import oc_backend
     import oc_seat
     import oc_seat_posture
@@ -1155,8 +1150,6 @@ def test_record_ladder_moves_on_when_a_start_is_refused(world, product, monkeypa
 
     store, room, _ = world
     assert product.RECORD_WRITER_LADDER == ("quick-neon-xhigh", "quick-sol61-xhigh")
-    monkeypatch.setattr(background_seat_policy, "neon_allowed", lambda **kw: True)
-    monkeypatch.setattr(background_seat_policy, "check_launch", lambda **kw: None)
     monkeypatch.setattr(oc_seat, "prepare_launch_inputs", lambda *a, **k: {"requested_model": k["model"]})
     monkeypatch.setattr(
         oc_seat_posture, "choose_seat",

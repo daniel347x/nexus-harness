@@ -154,7 +154,6 @@ def test_hourly_skips_when_finished_today_runs_on_explicit_since(tmp_path: Path,
             cfg,
             room=_FakeRoom(),
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-should-not-run"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -169,7 +168,6 @@ def test_hourly_skips_when_finished_today_runs_on_explicit_since(tmp_path: Path,
             cfg,
             room=_FakeRoom(),
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-explicit-since"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -210,7 +208,6 @@ def test_running_under_one_hour_waits(tmp_path: Path, monkeypatch, capsys):
             close_session=lambda sid, *, entry_point: closed.append(sid) or {"ok": True},
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-new"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -255,7 +252,6 @@ def test_running_over_one_hour_closes_via_started_by_job_marks_timed_out_and_not
             close_session=lambda sid, *, entry_point: {"ok": False, "code": "close_refused", "message": "not started_by_job"},
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-new"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -273,7 +269,6 @@ def test_running_over_one_hour_closes_via_started_by_job_marks_timed_out_and_not
             close_session=lambda sid, *, entry_point: closed.append(sid) or {"ok": True},
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-new"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -343,7 +338,6 @@ def test_timed_out_still_alive_holds_until_gone(tmp_path: Path, monkeypatch, cap
                 room=room,
                 send_notice=lambda **kw: notices.append(kw) or {"ok": True},
                 dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-should-not-start"},
-                check_policy=lambda **kw: None,
                 resolve_backend=lambda ref: "claude",
                 ingest_fn=lambda lvls: None,
             )
@@ -366,7 +360,6 @@ def test_timed_out_still_alive_holds_until_gone(tmp_path: Path, monkeypatch, cap
             room=gone_room,
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-fresh-2"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -409,7 +402,6 @@ def test_gone_running_marks_failed_notifies_and_restarts(tmp_path: Path, monkeyp
             room=room,
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "cc-restarted-1"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -475,7 +467,6 @@ def test_since_anchors_strictly_on_finished_never_timed_out_or_running(tmp_path:
             cfg,
             room=_FakeRoom(),
             dispatch=lambda **kw: {"session": "cc-retry-anchor"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -560,7 +551,6 @@ def test_retry_rebuilds_full_digests_and_inventory_without_skipping_digest_days(
             cfg,
             room=_FakeRoom(),
             dispatch=fake_dispatch,
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -667,7 +657,6 @@ def test_post_launch_wait_or_deliver_failure_writes_failed_null_session(
             cfg,
             room=_FakeRoom(),
             dispatch=lambda **kw: (_ for _ in ()).throw(SeatError("wait_ready failed: host dropped")),
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -715,7 +704,6 @@ def test_interrupted_starting_writes_launcher_exited_before_writeback_never_fail
             room=_FakeRoom(),
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: {"session": "cc-after-orphan"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -760,7 +748,6 @@ def test_monotone_writeback_preserves_early_finish(tmp_path: Path, monkeypatch, 
             cfg,
             room=_FakeRoom(),
             dispatch=fast_child_dispatch,
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )
@@ -847,7 +834,6 @@ def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
                 room=room,
                 close_session=lambda sid, *, entry_point: closed.append(sid) or {"ok": True},
                 dispatch=lambda **kw: dispatched.append(kw) or {"session": "ses_oc_new"},
-                check_policy=lambda **kw: None,
                 resolve_backend=lambda ref: "opencode",
                 ingest_fn=lambda lvls: None,
             )
@@ -874,7 +860,6 @@ def test_opencode_waiting_cover_does_not_close_or_replace_running_run(
             room=closed_room,
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "ses_oc_restarted"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "opencode",
             ingest_fn=lambda lvls: None,
         )
@@ -931,7 +916,6 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
             close_session=lambda sid, *, entry_point: closed.append(sid) or {"ok": True},
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "ses_oc_next"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "opencode",
             ingest_fn=lambda lvls: None,
         )
@@ -951,7 +935,6 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
             room=room_open,
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "ses_oc_next"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "opencode",
             ingest_fn=lambda lvls: None,
         )
@@ -977,7 +960,6 @@ def test_opencode_writer_closes_at_one_hour_and_restarts_next_tick_without_gone_
             room=room_closed,
             send_notice=lambda **kw: notices.append(kw) or {"ok": True},
             dispatch=lambda **kw: dispatched.append(kw) or {"session": "ses_oc_next"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "opencode",
             ingest_fn=lambda lvls: None,
         )
@@ -1087,7 +1069,6 @@ def test_no_busy_gate_or_wait(tmp_path: Path, monkeypatch, capsys):
             cfg,
             room=_FakeRoom(),
             dispatch=lambda **kw: {"session": "cc-sync-1"},
-            check_policy=lambda **kw: None,
             resolve_backend=lambda ref: "claude",
             ingest_fn=lambda lvls: None,
         )

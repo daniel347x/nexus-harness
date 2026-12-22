@@ -374,6 +374,46 @@ def test_rounds_scope_all_lists_one_session_per_item(tmp_path):
     assert payload["items"][0]["session_id"] == CLAUDE_SID
 
 
+def test_rounds_scope_all_projects_meta_backend_when_session_row_gone():
+    _ensure_store()
+    gone_neon = "agy-99999999-8888-4777-8666-555555555555"
+    gone_unknown = "cc-88888888-7777-4666-8555-444444444444"
+    store = marks_bridge._open_mark_store(marks_bridge.USE_DEFAULT_ENGINE_DB)
+    try:
+        store.set_mark(
+            f"turn:{gone_neon}@step_1",
+            "star",
+            meta={
+                "role": "assistant",
+                "time": 1800000100.0,
+                "excerpt": "archived neon turn",
+                "seq": 1,
+                "backend": "antigravity",
+                "label": {"title": "Archived Neon"},
+            },
+        )
+        store.set_mark(
+            f"turn:{gone_unknown}@msg_1",
+            "star",
+            meta={
+                "role": "assistant",
+                "time": 1800000050.0,
+                "excerpt": "turn without backend metadata",
+                "seq": 1,
+                "label": {"title": "No Backend"},
+            },
+        )
+    finally:
+        store.close()
+    handler = FakeHandler()
+    assert v2server.dispatch(handler, "/api/v2/rounds", "scope=all") is True
+    _kind, code, payload = handler.answer
+    assert code == 200 and payload["scope"] == "all"
+    by_subject = {row["subject"]: row for row in payload["items"]}
+    assert by_subject[f"turn:{gone_neon}@step_1"]["runtime"] == "antigravity"
+    assert by_subject[f"turn:{gone_unknown}@msg_1"]["runtime"] is None
+
+
 # --------------------------------------------------------------------------- sessions, turns and tools
 
 
@@ -1621,4 +1661,103 @@ def test_proof7_v2_reports_and_card_project_landed_address_and_include_also(tmp_
     assert code == 200
     assert [item["report_ap"] for item in card2["reports"]] == ["[ap:RPT001]"]
     assert card2["reports"][0]["address"] == "https://host1-test.tailnet.ts.net:8505/r/RPT001/"
+
+
+def test_turn_payload_route_serves_live_claude_neon_opencode_and_archived_full_text(tmp_path, monkeypatch):
+    """Piece (a): GET /api/v2/sessions/<sid>/turns/<msg_id> serves full turn text (live + archived) for all 3 engines."""
+    _ensure_store()
+    long_claude = "Full Claude reply: " + ("exact sentence " * 120)
+    claude_records = [
+        {"type": "user", "uuid": "u-1", "timestamp": "2026-12-15T10:00:00.000Z",
+         "message": {"role": "user", "content": "hello"}},
+        {"type": "assistant", "uuid": "a-1", "timestamp": "2026-12-15T10:00:01.000Z",
+         "message": {"id": "msg_full", "model": "claude-test", "stop_reason": "end_turn",
+                     "content": [{"type": "text", "text": long_claude}]}},
+    ]
+    _claude_session(_transcript(tmp_path / "claude-turn.jsonl", claude_records))
+
+    # 1. Live Claude turn
+    h_claude = FakeHandler()
+    assert v2server.dispatch(h_claude, f"/api/v2/sessions/{CLAUDE_SID}/turns/msg_full", "") is True
+    _k, code, body = h_claude.answer
+    assert code == 200 and body["ok"] is True and body["copy"] == "live"
+    assert body["turn"]["text"] == long_claude
+    assert body["turn"]["subject"] == f"turn:{CLAUDE_SID}@msg_full"
+
+    # 2. Missing turn returns 404 turn_not_found
+    h_missing = FakeHandler()
+    assert v2server.dispatch(h_missing, f"/api/v2/sessions/{CLAUDE_SID}/turns/msg_nope", "") is True
+    _k, code, err = h_missing.answer
+    assert code == 404 and err["status"] == "turn_not_found"
+
+    # 3. Live Neon turn (canonical UUID5 msg_id)
+    long_neon = "Full Neon reply: " + ("neon paragraph " * 100)
+    neon_records = [
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+         "created_at": "2026-12-15T10:00:00Z", "content": "hi neon"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+         "model": "gemini-4-neon-xhigh", "created_at": "2026-12-15T10:00:01Z", "content": long_neon},
+    ]
+    _neon_session(_transcript(tmp_path / "neon-turn.jsonl", neon_records))
+    neon_msg_id = marks_bridge.agy_row_uuid(NEON_SID, NEON_ENGINE_SID, 1)
+    h_neon = FakeHandler()
+    assert v2server.dispatch(h_neon, f"/api/v2/sessions/{NEON_SID}/turns/{neon_msg_id}", "") is True
+    _k, code, body = h_neon.answer
+    assert code == 200 and body["copy"] == "live"
+    assert body["turn"]["text"] == long_neon
+
+    # 4. Live OpenCode turn
+    oc_sid = "ses_turnpayload001"
+    long_oc = "Full OpenCode reply: " + ("opencode clause " * 100)
+    _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, live_state) "
+                 "VALUES (?, 'opencode', 'worker', 0, 0, 0, 'running')", (oc_sid,))
+    monkeypatch.setattr(reader.opencode_records, "read_conversation", lambda session_id, **_kw: {
+        "messages": [
+            {"id": "msg_oc_1", "type": "assistant", "time": {"created": 1_800_000_000_000},
+             "content": [{"type": "text", "text": long_oc}]},
+        ]
+    })
+    h_oc = FakeHandler()
+    assert v2server.dispatch(h_oc, f"/api/v2/sessions/{oc_sid}/turns/msg_oc_1", "") is True
+    _k, code, body = h_oc.answer
+    assert code == 200 and body["copy"] == "live"
+    assert body["turn"]["text"] == long_oc
+
+    # 5. Archived / historical session turn via real HistoryArchive
+    arch_sid = "cc-99999999-1111-4222-8333-444455556666"
+    long_arch = "Full archived reply: " + ("history line " * 100)
+    pane_tests = str(REPO / "transcription-pane" / "tests")
+    if pane_tests not in sys.path:
+        sys.path.insert(0, pane_tests)
+    import history_archive
+    import history_fixture as hf
+
+    archive_path = tmp_path / "turn-archive.sqlite3"
+    arch = hf.Archive(archive_path)
+    arch.add(
+        f"claude:{arch_sid}",
+        turns=[{**hf.assistant(0, 1_800_000_050_000, long_arch, model="claude-test"), "id": "msg_arch_full"}],
+        title="Archived turn session",
+        role="worker",
+        source=hf.host_record(arch_sid[3:], role="worker"),
+    )
+    arch.close()
+    real_archive = history_archive.HistoryArchive(
+        settings=lambda: SimpleNamespace(archive_path=str(archive_path))
+    )
+    monkeypatch.setattr(reader, "_history", lambda: real_archive)
+    try:
+        h_arch = FakeHandler()
+        assert v2server.dispatch(h_arch, f"/api/v2/sessions/{arch_sid}/turns/msg_arch_full", "") is True
+        _k, code, body = h_arch.answer
+        assert code == 200 and body["source"] == "history" and body["copy"] == "historical"
+        assert body["turn"]["text"] == long_arch
+
+        h_no_sess = FakeHandler()
+        assert v2server.dispatch(h_no_sess, "/api/v2/sessions/cc-00000000-0000-0000-0000-000000000000/turns/m1", "") is True
+        _k, code, err = h_no_sess.answer
+        assert code == 404 and err["status"] == "no_session_row"
+    finally:
+        real_archive._close()
+
 

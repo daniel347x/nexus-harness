@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+import allocator_providers
 import seat_roles
 from ..room import Room, _SnapshotTx
 from ..state import BoundFillerContext, StateRefused
@@ -102,6 +103,15 @@ def _require_nonempty_str(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise StateRefused("invalid_argument", f"{field} must be a trimmed non-empty string, got {value!r}")
     return value
+
+
+def _validate_birth_row(value: Any, *, provider_path: str | Path | None) -> str:
+    try:
+        return allocator_providers.validate_row(value, path=provider_path, where="row")
+    except allocator_providers.ProviderDataError as exc:
+        raise StateRefused("provider_data_unreadable", str(exc)) from None
+    except ValueError as exc:
+        raise StateRefused("invalid_argument", str(exc)) from None
 
 
 def _room_for_tx(tx: Any) -> tuple[Room, Any]:
@@ -362,7 +372,7 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=F1 registers X1 (HELD_TO_SUBSCRIPTION_ROOM_ROWS keeps RESEARCH.explain subscription-only; caps count Room.running_sessions at birth or stopped resume; parent deletion via Room.purge), X4 (initialize account/org check), and X13 (close-fenced refusal notices). One-input-per-generation hold (X3, X4 send, X15) deleted.,
+#   comment=F1 registers X1 (HELD_TO_SUBSCRIPTION_ROOM_ROWS keeps RESEARCH.explain subscription-only; validates birth row against config/allocator-providers.json rows via allocator_providers.validate_row; caps count Room.running_sessions at birth or stopped resume; parent deletion via Room.purge), X4 (initialize account/org check), and X13 (close-fenced refusal notices). One-input-per-generation hold (X3, X4 send, X15) deleted.,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including close-fenced X13 refusal notices via `messages.emit_turn_failure_notice`."""
@@ -395,12 +405,13 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         args = dict(start_args) if isinstance(start_args, Mapping) else {}
         pre = dict(preflight) if isinstance(preflight, Mapping) else {}
         config_path = pre.get("config_path") or args.get("config_path")
+        provider_path = pre.get("provider_data_path") or args.get("provider_data_path")
 
         if phase == "gate":
             if mode == "start" and "context_target" in args:
                 _validate_context_target(args["context_target"])
             if mode == "start" and "row" in args and args["row"] is not None:
-                _require_nonempty_str(args["row"], "row")
+                _validate_birth_row(args["row"], provider_path=provider_path)
             if mode == "start":
                 _check_fork_gate(
                     tx,

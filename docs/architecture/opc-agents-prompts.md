@@ -21,7 +21,7 @@ flowchart LR
         UDL["scripts/usage_db_login.py · chatgpt_accounts.py<br/>chatgpt_public_models()"]
         UNN["scripts/oc_usage_neon.py<br/>neon_transcript_models()"]
         CH_L["scripts/claude_headless/launch.py · oc_preflight.py<br/>claude_max_families · canonical_efforts · is_valid_claude_max_model"]
-        ALLOC["scripts/oc_seat_posture.py · background_seat_policy.py<br/>oc_allocator_compile.py · oc_backend.py · oc_provider_check.py"]
+        ALLOC["scripts/oc_seat_posture.py<br/>oc_allocator_compile.py · oc_backend.py · oc_provider_check.py"]
     end
 
     subgraph TS_PLG["OpenCode Plugin"]

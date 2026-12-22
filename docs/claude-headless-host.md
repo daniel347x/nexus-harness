@@ -28,7 +28,7 @@ The host owns **process supervision and framed local IPC only**:
 | What changed or what you need | What to do |
 |---|---|
 | Host Python code | `bash scripts/oc.sh claude_restart` (synchronous warm restart; adopts live channel generations, answers from the ready pipe, no quiet window or Manager end-turn wait). |
-| Everyday-close active Claude/Neon sessions whose `sessions.owes_work` is false | `bash scripts/oc.sh claude_restart --close-covered` (reads `Room.active_sessions`, so idle-parked seats are never touched; closes through the everyday-close door `oc_seat.park_session`; never restarts the host). |
+| Stop recorded running Claude/Neon sessions with no owed work | `bash scripts/oc.sh claude_restart --close-covered` (reads `Room.running_sessions` and `Room.session_owes_work`, delegates to `oc_seat.stop_session` and reports `closed`, `kept` and `failed`; never restarts the host). |
 | Reclaim `host.sqlite3` space offline | `bash scripts/oc.sh claude_restart --compact-store [--warm] [--host-already-stopped]`. |
 | Inspect restart history | `bash scripts/oc.sh claude_restart --status <ID>` or `--operations [--all] [--json]`. |
 | Select another Claude Max login for new work | `bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]` (routes strictly through live host `use_account`; immediate, no host restart). |
@@ -164,14 +164,15 @@ reads (zero sleep or backoff loops):
      `health.warm.uncertain` and touches nothing (no signal, no drain, no close).
 4. `adoption.start(host)` (awaited by `Host.serve` before socket bind/readiness) starts queued
    adopted I/O, then reads `Room.running_sessions(engine='claude', live=False)` and
-   `Room.running_sessions(engine='antigravity', live=False)` and delegates each recorded ID to
-   `Host.truncate_superseded_stdout` so fully drained running rows omitted by `adopt_all` also
-   reconcile any missed open-phase stdout retirement after a crash/restart.
+   `Room.running_sessions(engine='antigravity', live=False)` and delegates each recorded ID
+   off-loop via `host.run_db` to `Host.truncate_superseded_stdout` so fully drained running rows
+   omitted by `adopt_all` also reconcile any missed open-phase stdout retirement after a
+   crash/restart.
 
 **Host output lifetime split (running-phase rollover vs final F2 root removal, `[ap:88JSZE]` rev 3):**
 - **Running-phase superseded stdout retirement (`Host.truncate_superseded_stdout`):** one shared
-  internal host method for both Claude and Neon, called after lock-retry `record_drained` commits
-  with `completed is True` in `NativeSession.exited` / `Native.exited` (off-loop via `host.run_db`),
+  internal host method for both Claude and Neon, called off-loop via `host.run_db` after lock-retry
+  `record_drained` commits with `completed is True` in `NativeSession.exited` / `Native.exited`,
   after nonresident replacement drain commits in `Host.resume` / `Runtime._attach`, after successful
   successor `record_process` (`published and not stop_requested`) plus started I/O before optional
   init/ACP waits, and during `adoption.start`. It reads recorded `live_state == 'running'`,
@@ -215,8 +216,9 @@ internal `reason="replace"` (admitted live-generation replacement):
   result meanings are unchanged.
 - Stops the generation cleanly, reaps defunct children (`census.reap_defunct`), and — for Neon
   generations carrying a `run_scope` — confirms the transient cgroup v2 scope is empty via
-  `census.scope_emptied` before clearing `run_scope` post-drain strictly with
-  `AND close_requested_at IS NULL`.
+  `census.scope_emptied`. The separate pre-spawn `sessions.clear_run_scope_after_drain`
+  CAS requires the exact session and generation, absent pid and `drained_generation = generation - 1`;
+  a stopped mark does not invalidate that recorded drain proof.
 
 ---
 
@@ -342,7 +344,7 @@ the restart owner fires one non-blocking topmost Windows pop-up (`powershell.exe
 # Synchronous warm host restart (adopts live channel generations; waits for instance notify):
 bash scripts/oc.sh claude_restart
 
-# Close open Claude/Antigravity sessions whose core sessions.owes_work is false (Unit 2 I-8):
+# Stop recorded running Claude/Antigravity sessions whose Room.session_owes_work is false:
 bash scripts/oc.sh claude_restart --close-covered
 
 # Offline host.sqlite3 compaction (optionally followed by --warm restart):

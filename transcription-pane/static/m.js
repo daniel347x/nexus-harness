@@ -1455,37 +1455,69 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     });
   }
 
+  function phoneReadAloudSettings() {
+    const r = phoneResolved();
+    return { provider: r.provider, model: r.model,
+      apiKey: (setting('refine_' + r.provider + '_api_key', '') || '').trim(),
+      thinking: r.thinking, historyMode: r.historyMode, budgetKb: r.budget };
+  }
+  function phoneV2JumpTurnIfShowing({sessionId,subject,seq}={}) {
+    const canonical=v2CanonicalId(sessionId);
+    if (!canonical || canonical !== activeV2SessionId()) return;
+    v2ConvCtrl?.jumpToTurn?.({sessionId:canonical,subject:subject || null,seq:typeof seq === 'number' ? seq : null});
+    thumbStrip?.reading?.();
+  }
   // @beacon[
   //   id=opc-pane@phoneV2ReadAloud,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-read-aloud,
   //   kind=ast,
-  //   comment=Bridges phone V2 Conversation and Rounds clicks onto the shared opcReadAloud player using phoneResolved Refine settings. Today sends contextQuery {backend, id: sid} (causing 400 on Claude and Neon), keys conversation as sid, falls back to truncated excerpt from Rounds, and omits playlist/next.,
+  //   comment=Thin phone V2 host adapter delegating Conversation, thinking-block, Rounds and Starred clicks to shared opcReadAloud.openV2Turn with immutable opcV2Rounds playlists (buildRoundsPlaylist / buildItemsPlaylist over pure buildV2TurnSpec), canonical conversationKey, unified {session} context, explicit sourceKind, full-text loadText, and phoneReadAloudSettings.,
   // ]
-  function phoneV2ReadAloud(turnOrItem) {
-    if (!globalThis.opcReadAloud?.open || !turnOrItem) return false;
-    const textBody=String(turnOrItem.text || turnOrItem.excerpt || '').trim();
-    if (!textBody) return false;
-    const sid=String(turnOrItem.session_id || activeV2SessionId() || '');
-    const engine=(typeof turnOrItem.engine === 'string' && turnOrItem.engine) || (typeof turnOrItem.runtime === 'string' && turnOrItem.runtime) ||
-      (state.target && mid(state.target) === sid ? engineOf(state.target) : state.viewing && v2CanonicalId(state.viewing) === sid ? engineOf(state.viewing) : null);
-    if (!engine || !sid) return false;
-    const backend=engine;
-    const msgId=(typeof turnOrItem.subject === 'string' && turnOrItem.subject.includes('@'))
-      ? turnOrItem.subject.split('@').slice(1).join('@') : String(turnOrItem.seq ?? '');
-    const contextQuery={backend,id:sid};
-    const who=turnOrItem.role === 'user' ? 'user' : 'assistant';
-    const whoName=state.viewing ? state.viewing.title : (state.target?.title || turnOrItem.session_name || 'Manager');
-    return globalThis.opcReadAloud.open({
-      backend,conversation:sid,message:msgId,part:'text',text:textBody,
-      time:turnOrItem.ts ? Math.floor(turnOrItem.ts/1000) : null,
-      speaker:who === 'user' ? 'the user' : 'the assistant ('+whoName+')',
-      title:[who === 'user' ? 'You' : whoName,turnOrItem.ts ? clockTime(turnOrItem.ts/1000) : ''].filter(Boolean).join(' · '),
-      contextQuery,
-      contextNote:contextQuery ? '' : 'no conversation context (this view has no conversation path)',
-      settings:()=>{ const r=phoneResolved(); return {provider:r.provider,model:r.model,
-        apiKey:(setting('refine_'+r.provider+'_api_key','') || '').trim(),
-        thinking:r.thinking,historyMode:r.historyMode,budgetKb:r.budget}; },
-    });
+  function phoneV2ReadAloud(turnOrItem, opts = {}) {
+    const owner = globalThis.opcReadAloud;
+    if (!owner?.openV2Turn || !turnOrItem) return false;
+    const activeSid = activeV2SessionId();
+    const capturedSid = String(turnOrItem.session_id || opts.sessionId || activeSid || '').trim();
+    const lookupEngine = sid => (state.target && mid(state.target) === sid ? engineOf(state.target)
+      : state.viewing && v2CanonicalId(state.viewing) === sid ? engineOf(state.viewing) : null);
+    const lookupTitle = (it, sid) => (state.viewing && v2CanonicalId(state.viewing) === sid ? state.viewing.title
+      : state.target && mid(state.target) === sid ? state.target.title
+      : it?.session_name || state.viewing?.title || state.target?.title || 'Manager');
+    const capturedEngine = lookupEngine(capturedSid);
+    const capturedTitle = lookupTitle(turnOrItem, capturedSid);
+    const host = {
+      doc: document,
+      marksClient: v2MarksClient,
+      activeSessionId: activeSid,
+      engineFor: sid => (sid === capturedSid && capturedEngine) || lookupEngine(sid),
+      titleFor: (it, sid) => it?.session_name || (sid === capturedSid && capturedTitle) || lookupTitle(it, sid),
+      settings: phoneReadAloudSettings,
+    };
+    const buildTurnSpec = (item, extraOpts = {}) => owner.buildV2TurnSpec(item, host, extraOpts);
+    let playlist = opts.playlist !== undefined ? opts.playlist : null;
+    if (playlist === null && opts.playlist !== null && opts.playlistSpec && globalThis.opcV2Rounds) {
+      const ps = opts.playlistSpec;
+      if (ps.kind === 'rounds' && typeof globalThis.opcV2Rounds.buildRoundsPlaylist === 'function') {
+        playlist = globalThis.opcV2Rounds.buildRoundsPlaylist({
+          marksClient: v2MarksClient,
+          sessionId: ps.sessionId || capturedSid,
+          currentSubject: ps.currentSubject || turnOrItem.subject,
+          initialItems: ps.initialItems,
+          onJumpTurn: typeof phoneV2JumpTurnIfShowing === 'function' ? phoneV2JumpTurnIfShowing : null,
+          buildTurnSpec,
+        });
+      } else if (ps.kind === 'items' && typeof globalThis.opcV2Rounds.buildItemsPlaylist === 'function') {
+        playlist = globalThis.opcV2Rounds.buildItemsPlaylist({
+          marksClient: v2MarksClient,
+          entries: ps.entries,
+          currentSubject: ps.currentSubject || turnOrItem.subject,
+          buildTurnSpec,
+        });
+      }
+    }
+    const openOpts = playlist ? { ...opts, playlist } : opts;
+    try { return owner.openV2Turn(turnOrItem, host, openOpts); }
+    catch (e) { if (e?.reason === 'engine_not_known') { notice(e.message, true); return false; } throw e; }
   }
   async function phoneV2OpenDecision(rulingId, anchorOrData) {
     if (!rulingId || !v2MarksClient) return;
@@ -2943,7 +2975,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@showPhoneView,
   //   slice_labels=opc-pane,opc-view,opc-v2-programs,
   //   kind=ast,
-  //   comment=The phone view switch preserves Manager draft and existing keyboard controls across Chat, direct-mounted V2 Programs, Context (opened from the top ⋯ menu), and View, whose expand button shows only there and whose expanded state ends as View is left, updating V2 Programs and Conversation visibility cleanly with zero iframes for Programs.,
+  //   comment=The phone view switch preserves Manager draft and existing keyboard controls across Chat, direct-mounted V2 Programs, Context (opened from the top ⋯ menu), and View, whose expand button shows only there and whose expanded state ends as View is left, attaching m.html's single opcReadAloud.openViewDocument to #m-glimpse-frame beside shown() and updating V2 Programs and Conversation visibility cleanly with zero iframes for Programs.,
   // ]
   function showPhoneView(view) {
     if (!PHONE_VIEWS.includes(view)) view='chat';
@@ -2960,13 +2992,30 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     v2ConvCtrl?.setVisible?.(view === 'chat');
     v2ProgramsCtrl?.setVisible?.(view === 'programs');
     renderTarget();
+    const attachViewReadAloud=()=>{
+      try {
+        const win=$('glimpse-frame')?.contentWindow;
+        win?.opcAppMetadata?.scriptsReady?.().then(()=>{
+          try {
+            if (win.opcGlimpseView?.attachReadAloud && globalThis.opcReadAloud?.openViewDocument) {
+              win.opcGlimpseView.attachReadAloud(docSpec=>
+                globalThis.opcReadAloud.openViewDocument(docSpec,{doc:document,settings:phoneReadAloudSettings}));
+            }
+          } catch (_) { /* report navigation */ }
+        });
+      } catch (_) { /* report navigation */ }
+    };
     if (view === 'programs') {
       v2ProgramsCtrl?.setActiveSession?.(activeV2SessionId());
     } else if (view === 'glimpse') {
       const frame=$('glimpse-frame');
       if (!frame._opcRefreshVisibility) {
         frame._opcRefreshVisibility=true;
-        frame.addEventListener('load',()=>{try{frame.contentWindow?.opcGlimpseView?.shown?.(state.view==='glimpse');}catch(_){/* report navigation */}});
+        frame.addEventListener('load',()=>{
+          try{frame.contentWindow?.opcGlimpseView?.shown?.(state.view==='glimpse');}catch(_){/* report navigation */}
+          attachViewReadAloud();
+        });
+        attachViewReadAloud();
       }
       if (!frame.getAttribute('src')) frame.src=globalThis.opcSource?.frameUrl?.('/glimpse.html') ?? '/glimpse.html';
     } else if (view === 'context') {

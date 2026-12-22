@@ -94,7 +94,7 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """WO 7 (F6) + [ap:L4KASY]/[ap:BFXY9D] WO-2 Option A: _default_start_daily_seat calls
-    oc_seat_posture.choose_seat(neon_allowed=False) and dispatches OpenCode DAILY_SEAT offline."""
+    oc_seat_posture.choose_seat and dispatches OpenCode DAILY_SEAT offline."""
     import oc_backend
     import oc_client
     import oc_seat
@@ -162,7 +162,7 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
         assert direct_res["session"] == "ses_daily_real_1"
         assert isinstance(direct_res["message_id"], int)
         assert len(choose_calls) == 1
-        assert choose_calls[0]["kwargs"]["neon_allowed"] is False
+        assert "neon_allowed" not in choose_calls[0]["kwargs"]
         assert choose_calls[0]["kwargs"]["agent"] == oc_engine.DAILY_SEAT["agent"]
         assert choose_calls[0]["kwargs"]["model"] == oc_engine.DAILY_SEAT["model"]
         assert choose_calls[0]["kwargs"]["variant"] == oc_engine.DAILY_SEAT["effort"]

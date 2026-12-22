@@ -1918,7 +1918,7 @@ def test_cmd_quick_standing_role_emits_canonical_standing_role_and_normalized_se
         seq = {"n": 0}
         host_calls: list[tuple[str, dict]] = []
 
-        def _fake_choose_seat(role, program, agent, model, variant, neon_allowed, **kw):
+        def _fake_choose_seat(role, program, agent, model, variant, **kw):
             chosen_roles.append(role)
             if model and str(model).startswith("anthropic/"):
                 return oc_seat_posture.SeatChoice(

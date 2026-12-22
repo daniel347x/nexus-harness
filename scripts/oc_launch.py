@@ -39,6 +39,7 @@ import oc_seat  # noqa: E402
 from conductor_fence import require_conductor_hold  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
+from engine.operations import fillers as ops_fillers  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused, birth_write_modules, programs as state_programs, sessions as state_sessions  # noqa: E402
 from engine.store import Store, StoreError  # noqa: E402
@@ -327,7 +328,7 @@ def _close_unseated_session(
 #   id=oc-launch@_start_conductor_no_input,
 #   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Create the native Conductor without input and return (session id, host reply or None). OpenCode: oc_create_session in the Conductor-owned CONDUCTOR_CWD (also supplied to quick-program preflight) with no native parentID, writing no managed row; the caller's transaction starts and seats it. Claude and Neon: the host launch or antigravity launch call, whose host commits sessions.start in its own transaction, and that start reads the program row (lifecycle, excluded_families), so the row must already exist.,
+#   comment=Create the native Conductor without input and return (session id, host reply or None). OpenCode: oc_create_session in the Conductor-owned CONDUCTOR_CWD (also supplied to quick-program preflight) with no native parentID, writing no managed row; the caller's transaction starts and seats it. Claude and Neon: the host launch or antigravity launch call forwarding attested caller_check so F8 X1 halt-recovery inheritance fires, whose host commits sessions.start in its own transaction, and that start reads the program row (lifecycle, excluded_families), so the row must already exist.,
 # ]
 def _start_conductor_no_input(
     *,
@@ -340,6 +341,7 @@ def _start_conductor_no_input(
     parent: str,
     target: float | None,
     excluded_families: list[str],
+    caller_check: Mapping[str, Any] | None = None,
     host: Any = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Create without input at the owned destination; return `(session_id, host_reply_or_none)`."""
@@ -380,6 +382,7 @@ def _start_conductor_no_input(
     _raw_ps = _ident.get("commit") if isinstance(_ident, dict) else None
     prompt_source = _raw_ps if isinstance(_raw_ps, str) and _raw_ps.strip() else None
     ps_kwargs = {"prompt_source": prompt_source} if prompt_source is not None else {}
+    cc_kwargs = {"caller_check": caller_check} if caller_check is not None else {}
 
     if engine == "claude":
         system_prompt = seat_prompt.compose_conductor_prompt()["text"]
@@ -397,6 +400,7 @@ def _start_conductor_no_input(
             close_on_done=0,
             await_confirmation=bool(excluded_families),
             start_args=wire_start_args,
+            **cc_kwargs,
             **ps_kwargs,
         )
         verb_name = "launch"
@@ -415,6 +419,7 @@ def _start_conductor_no_input(
             system_prompt=system_prompt,
             close_on_done=0,
             start_args=wire_start_args,
+            **cc_kwargs,
             **ps_kwargs,
         )
         verb_name = "antigravity(launch)"
@@ -582,7 +587,7 @@ def seed_program_birth(
 #   id=oc-launch@_seat_first_conductor,
 #   slice_labels=opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seat the first Conductor of a program whose row exists: native start without input (a Claude or Neon host commits its own row), the X11 protected proof, then one transaction of the OpenCode-only sessions.start and sessions.seat case 3 with the caller's M1 key; closes an unseated session on any refusal and raises only before the seat commits; shared by birth_program and launch_seeded.,
+#   comment=Seat the first Conductor of a program whose row exists: native start without input (forwarding caller_check on Claude/Neon; reading halt.lock outside SQLite for OpenCode), the X11 protected proof, then one transaction of the OpenCode-only sessions.start (with halt_lock preflight) and sessions.seat case 3 with the caller's M1 key; closes an unseated session on any refusal and raises only before the seat commits; shared by birth_program and launch_seeded.,
 # ]
 def _seat_first_conductor(
     *,
@@ -610,6 +615,7 @@ def _seat_first_conductor(
     The caller's M1 key function receives the newly created native session id. Delivery watching belongs
     to the caller after this helper returns the committed session, seat number and seat input.
     """
+    caller_check = oc_seat._ipc_caller_check(caller_id, env)
     sid, host_reply = _start_conductor_no_input(
         engine=engine,
         choice=choice,
@@ -620,6 +626,7 @@ def _seat_first_conductor(
         parent=caller_id,
         target=target,
         excluded_families=excluded_families,
+        caller_check=caller_check,
         host=host,
     )
 
@@ -637,6 +644,7 @@ def _seat_first_conductor(
             if engine != "opencode"
             else ({"requested_model": canonical_model} if excluded_families else None)
         )
+        halt_pf = ops_fillers.read_halt_recovery_preflight() if engine == "opencode" else None
         write_scope = birth_write_modules(queue=queue_act is not None)
         with store.write(write_scope) as tx:
             if engine == "opencode":
@@ -656,6 +664,7 @@ def _seat_first_conductor(
                     tx,
                     core_row=core_row,
                     caller_check={"caller": caller_id, "env": env},
+                    preflight={"halt_lock": halt_pf},
                     start_args={
                         "role": CONDUCTOR_AGENT,
                         "row": "CONDUCTOR",
@@ -1135,6 +1144,7 @@ def resume_program(
 
         short = title or prog_row.get("title") or prog_id
         session_title = f"{prog_id}-{preview_n:03d} · {short}"
+        caller_check = oc_seat._ipc_caller_check(caller_id, env)
         sid, host_reply = _start_conductor_no_input(
             engine=engine,
             choice=choice,
@@ -1145,6 +1155,7 @@ def resume_program(
             parent=caller_id,
             target=target,
             excluded_families=excluded_families,
+            caller_check=caller_check,
             host=host,
         )
 
@@ -1162,6 +1173,7 @@ def resume_program(
                 if engine != "opencode"
                 else ({"requested_model": canonical_model} if excluded_families else None)
             )
+            halt_pf = ops_fillers.read_halt_recovery_preflight() if engine == "opencode" else None
             write_scope = birth_write_modules(queue=queue_act is not None)
             with target_store.write(write_scope) as tx:
                 if engine == "opencode":
@@ -1181,6 +1193,7 @@ def resume_program(
                         tx,
                         core_row=core_row,
                         caller_check={"caller": caller_id, "env": env},
+                        preflight={"halt_lock": halt_pf},
                         start_args={
                             "role": CONDUCTOR_AGENT,
                             "row": "CONDUCTOR",

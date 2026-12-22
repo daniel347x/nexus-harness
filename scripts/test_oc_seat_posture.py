@@ -134,7 +134,7 @@ def test_closed_families_reads_room_policy_and_refuses_errors(tmp_path: Path, mo
         store.close()
 
 
-def test_helper_rungs_and_step_down_respect_closed_pools_and_forbid_neon():
+def test_helper_rungs_and_step_down_respect_closed_pools():
     ladders = {
         "helpers": {
             "preferred": ["ds41go-flash", "neon-xhigh"],
@@ -143,24 +143,22 @@ def test_helper_rungs_and_step_down_respect_closed_pools_and_forbid_neon():
     }
     assert sp.helper_rungs(ladders) == ["ds41go-flash", "neon-xhigh", "ds41-flash", "sol61-xhigh"]
 
-    # With cash_route_closed retired (WO-9), openrouter rung is admitted when openrouter is not closed.
-    rung = sp.step_down("quick-ds41go-flash", {"go"}, ladders, forbid_neon=True)
+    # Closing go steps down onto neon-xhigh; closing go+neon steps onto openrouter (ds41-flash).
+    ordinary = sp.step_down("quick-ds41go-flash", {"go"}, ladders)
+    assert ordinary is not None
+    assert ordinary.agent == "quick-neon-xhigh"
+
+    rung = sp.step_down("quick-ds41go-flash", {"go", "neon"}, ladders)
     assert rung is not None
     assert rung.agent == "quick-ds41-flash"
     assert rung.family == "openrouter"
-    assert any("neon_forbidden_for_background" in p for p in rung.passed)
     assert all("cash_route_closed" not in p for p in rung.passed)
 
     # Closing the openrouter pool still skips ds41-flash cleanly onto sol61-xhigh.
-    rung_closed = sp.step_down("quick-ds41go-flash", {"go", "openrouter"}, ladders, forbid_neon=True)
+    rung_closed = sp.step_down("quick-ds41go-flash", {"go", "neon", "openrouter"}, ladders)
     assert rung_closed is not None
     assert rung_closed.agent == "quick-sol61-xhigh"
-    assert any("neon_forbidden_for_background" in p for p in rung_closed.passed)
     assert any("openrouter closed" in p for p in rung_closed.passed)
-
-    ordinary = sp.step_down("quick-ds41go-flash", {"go"}, ladders, forbid_neon=False)
-    assert ordinary is not None
-    assert ordinary.agent == "quick-neon-xhigh"
 
 
 def test_retired_symbols_are_deleted():
@@ -177,31 +175,24 @@ def test_retired_symbols_are_deleted():
         assert not hasattr(sp, retired), f"retired symbol {retired!r} still present"
 
 
-def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_background_wins(tmp_path: Path):
-    """R3: concurrent_neon_allowed is enforced separately from neon_allowed across explicit model, unmapped agent, ladder rung, non-ladder agent, and pooled group."""
+def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths(tmp_path: Path):
+    """R3: concurrent_neon_allowed is enforced across explicit model, unmapped agent, ladder rung, non-ladder agent, and pooled group."""
     import allocator_providers
 
     catalog = allocator_providers.load_provider_data()
     store, room, alloc, actor = _seed_store(tmp_path)
     try:
-        # 1. Explicit model path: background ban wins over concurrent opt-in; foreground opt-in distinct code.
-        with pytest.raises(sp.SeatChoiceError) as exc_exp_bg:
-            sp.choose_seat(
-                "worker", None, None, "antigravity/gemini-4-neon", "xhigh",
-                neon_allowed=False, concurrent_neon_allowed=False, room=room, catalog=catalog,
-            )
-        assert exc_exp_bg.value.code == "neon_forbidden_for_background"
-
+        # 1. Explicit model path: concurrent opt-in distinct code.
         with pytest.raises(sp.SeatChoiceError) as exc_exp_fg:
             sp.choose_seat(
                 "worker", None, None, "antigravity/gemini-4-neon", "xhigh",
-                neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+                concurrent_neon_allowed=False, room=room, catalog=catalog,
             )
         assert exc_exp_fg.value.code == "concurrent_neon_worker_requires_opt_in"
 
         ok_exp = sp.choose_seat(
             "worker", None, None, "antigravity/gemini-4-neon", "xhigh",
-            neon_allowed=True, concurrent_neon_allowed=True, room=room, catalog=catalog,
+            concurrent_neon_allowed=True, room=room, catalog=catalog,
         )
         assert ok_exp.model == "antigravity/gemini-4-neon"
 
@@ -209,16 +200,9 @@ def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_backgr
         with pytest.raises(sp.SeatChoiceError) as exc_unmapped:
             sp.choose_seat(
                 "unmapped_custom_role", None, "quick-neon-xhigh", None, None,
-                neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+                concurrent_neon_allowed=False, room=room, catalog=catalog,
             )
         assert exc_unmapped.value.code == "concurrent_neon_worker_requires_opt_in"
-
-        with pytest.raises(sp.SeatChoiceError) as exc_unmapped_bg:
-            sp.choose_seat(
-                "unmapped_custom_role", None, "quick-neon-xhigh", None, None,
-                neon_allowed=False, concurrent_neon_allowed=False, room=room, catalog=catalog,
-            )
-        assert exc_unmapped_bg.value.code == "neon_forbidden_for_background"
 
         # 3. Single-candidate ladder rung AND non-ladder explicit agent paths
         alloc.create_ladder(
@@ -239,7 +223,7 @@ def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_backgr
         )
         picked_fg = sp.choose_seat(
             "worker", None, "quick-neon-xhigh", None, None,
-            neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+            concurrent_neon_allowed=False, room=room, catalog=catalog,
         )
         assert picked_fg.agent == "quick-sol61-xhigh"
         assert any(
@@ -250,7 +234,7 @@ def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_backgr
         # Non-ladder explicit Neon agent (e.g. 'neon-high' not in ladder rungs) passes over with opt-in reason -> falls through to sol61.
         picked_nonladder = sp.choose_seat(
             "worker", None, "neon-high", None, None,
-            neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+            concurrent_neon_allowed=False, room=room, catalog=catalog,
         )
         assert picked_nonladder.agent == "quick-sol61-xhigh"
         assert any(
@@ -261,7 +245,7 @@ def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_backgr
         # Default concurrent_neon_allowed=True preserves ordinary Neon admission!
         picked_default = sp.choose_seat(
             "worker", None, "quick-neon-xhigh", None, None,
-            neon_allowed=True, room=room, catalog=catalog,
+            room=room, catalog=catalog,
         )
         assert picked_default.agent == "quick-neon-xhigh"
 
@@ -278,7 +262,6 @@ def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_backgr
             cands,
             exclusions=(),
             closed_pools=frozenset(),
-            neon_allowed=True,
             concurrent_neon_allowed=False,
             refused_entries=(),
             catalog=catalog,
@@ -366,7 +349,6 @@ def test_choose_seat_prefer_quick_resolves_bare_rungs_to_quick_twins_and_preserv
                 None,
                 None,
                 None,
-                neon_allowed=True,
                 ladder="prose_writers",
                 room=room,
                 catalog=catalog,
@@ -377,7 +359,6 @@ def test_choose_seat_prefer_quick_resolves_bare_rungs_to_quick_twins_and_preserv
                 None,
                 None,
                 None,
-                neon_allowed=True,
                 ladder="prose_writers",
                 room=room,
                 catalog=catalog,
@@ -389,7 +370,6 @@ def test_choose_seat_prefer_quick_resolves_bare_rungs_to_quick_twins_and_preserv
                 None,
                 None,
                 None,
-                neon_allowed=True,
                 ladder="prose_writers",
                 room=room,
                 catalog=catalog,
@@ -409,7 +389,6 @@ def test_choose_seat_prefer_quick_resolves_bare_rungs_to_quick_twins_and_preserv
             None,
             None,
             None,
-            neon_allowed=True,
             ladder="prefixed_check",
             room=room,
             catalog=catalog,

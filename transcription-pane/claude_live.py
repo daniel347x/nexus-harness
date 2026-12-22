@@ -316,7 +316,7 @@ def _agy_epoch(state, total):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
-#   comment=Stateless Claude and Neon conversation authority: Room.session gives the recorded row (generation, process, close request, transcript path, context fields) on every request, the host accepts the control acts, and Claude native JSONL and agy_records give conversation bodies. No follower, card map, per-session host state read, status cache, deadline or retry survives.,
+#   comment=Stateless Claude and Neon conversation authority: Room.session gives the recorded row (generation, process, lifecycle, stop cause, purge state, transcript path and context fields) on every request, the host accepts the control acts, and Claude native JSONL and agy_records give conversation bodies. No follower, card map, per-session host state read, status cache, deadline or retry survives.,
 # ]
 class ClaudeFacade:
     _read_depth = _operation_field('read_depth')
@@ -1194,10 +1194,10 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.reconnect,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One control intent reconnects a gone Manager through U2-P5's one admitted resume (oc_seat.resume_session with the press's expected generation, live_replacement=False, attested_actor and the verified door) only when Room records a Manager, engine claude or antigravity, no close request and process gone; zero cwd, effort, system prompt, wait, retry or substitute transport.,
+    #   comment=One control intent reconnects a non-purged gone Manager through U2-P5's one admitted resume (oc_seat.resume_session with the press's expected generation, live_replacement=False, attested_actor and the verified door). The recorded Manager role, Claude or Antigravity engine, purge state and gone process decide eligibility; stopped rows remain eligible. No cwd, effort, system prompt, wait, retry or substitute transport.,
     # ]
     def reconnect(self, targetRef, executionId, generation, *, door):
-        """Reconnect a gone registered Manager through U2-P5's admitted resume act."""
+        """Reconnect a non-purged gone registered Manager through U2-P5's admitted resume act."""
         return self._reconnect(targetRef, executionId, generation, door=door)
 
     @control_operation

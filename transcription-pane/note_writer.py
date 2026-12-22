@@ -12,7 +12,7 @@ attested by Dan's verified door (or I-3 session caller), forwarding ``output_tok
 client, no new host IPC verb, no unrowed ``claude -p`` child and no Anthropic API fallback.
 
 The OpenCode route is one stateless ``POST /api/experimental/generate/text`` through RB-3
-``backend_for`` and ``background_seat_policy``, failing loudly: it has no session, no tools, no
+``backend_for``, failing loudly: it has no session, no tools, no
 usage receipt and no native cancellation receipt.
 
 Nothing here runs a child of its own, sleeps, polls, waits out a deadline, captures an account or
@@ -416,11 +416,10 @@ def write(
 #   id=note-writer@_write_opencode,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Use public stateless generation on the exact model and effort through backend_for and the real background policy with an explicit Classification; one request with no replay or polling. Typed WriterResult replies retain note_parts beside unchanged text.,
+#   comment=Use public stateless generation on the exact model and effort through backend_for; one request with no replay or polling. Typed WriterResult replies retain note_parts beside unchanged text.,
 # ]
 def _write_opencode(system, user, model, effort, *, gone, clock):
-    """One explicitly classified stateless call; no session, agent turn or retry."""
-    from background_seat_policy import Classification, check_launch
+    """One stateless OpenCode call; no session, agent turn or retry."""
     from oc_backend import backend_for
     from oc_client import oc_request, parse_model_ref
     import gpt62_launch_guard
@@ -430,7 +429,6 @@ def _write_opencode(system, user, model, effort, *, gone, clock):
     if route != 'opencode':
         raise WriterError(400, 'schema', f'the stateless text stopgap runs only on OpenCode; {model} resolves to {route}',
                           detail_code='writer_invalid_request')
-    check_launch(backend=route, own=Classification(launcher='oc_view.sealed'))
     gpt62_launch_guard.check_launch(ref)
     started = clock()
     prompt = system + '\n\n--- User material ---\n\n' + user

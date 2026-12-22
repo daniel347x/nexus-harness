@@ -870,7 +870,6 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
                 socket=row["socket"],
                 title="Boom answer · " + title,
                 log_path=log,
-                launcher=LAUNCHER,
                 default_row=DEFAULT_ROW,
                 target=target,
                 exclusions=run.get("exclusions") or (),

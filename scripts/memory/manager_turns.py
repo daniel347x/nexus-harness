@@ -1,7 +1,7 @@
 """Dan's conversation with the Manager as a person reads it: Dan's words and the Manager's replies.
 
 Built strictly on Destination 2's single core:
-- Live Manager discovery uses Room (`open_sessions`, `sessions_born`, `sessions_overlapping`)
+- Live Manager discovery uses Room (`running_sessions`, `sessions_born`, `sessions_overlapping`)
   with zero folder scans, zero prefix guesses, and zero best-effort live-to-History fallbacks.
 - Source copy ∈ {"live", "historical"} is chosen up front from recorded facts:
   recorded `transcript_path` and not purged -> "live" via `claude_records.read_conversation`

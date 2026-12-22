@@ -692,6 +692,11 @@
   user-select: none;
 }
 
+.v2-conv-mount .v2-thinking-aloud {
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
 .v2-conv-mount .v2-thinking-body {
   padding: 6px 9px;
   border-top: 1px solid var(--v2-think-border);
@@ -922,6 +927,11 @@
   align-items: center;
   gap: 5px;
   font-size: 11.5px;
+}
+
+.v2-rounds-mount .v2-play-unread-btn {
+  border-color: rgba(122, 162, 247, 0.55);
+  color: #b7d0ff;
 }
 
 .v2-rounds-mount .v2-rounds-scroll {

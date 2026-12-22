@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import background_seat_policy  # noqa: E402
+import allocator_providers  # noqa: E402
 import gpt62_launch_guard  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_client  # noqa: E402
@@ -657,24 +657,13 @@ def _run_quick(
     conductor_backend = oc_backend.backend_for(a.model)
     worker_backend = oc_backend.backend_for(a.worker) if (not a.full and a.route == "fresh" and a.worker) else None
 
-    # R3(b): Enforce declared background policy and explicit Neon opt-in STRICTLY ABOVE check_runtimes.
-    bg_neon_allowed = True
-    if not a.full and a.route in ("fresh", "fork"):
+    # Validate optional codebook --row and explicit concurrent-Neon opt-in strictly above check_runtimes.
+    if a.row is not None:
         try:
-            bg_neon_allowed = background_seat_policy.neon_allowed(
-                own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
-                path=provider_data_path,
-            )
-        except background_seat_policy.BackgroundSeatError as exc:
-            raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
+            allocator_providers.validate_row(a.row, path=provider_data_path, where="row")
+        except (ValueError, allocator_providers.ProviderDataError) as exc:
+            raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code="invalid_argument") from exc
     if not a.full and a.route == "fresh" and worker_backend == "antigravity":
-        if not bg_neon_allowed:
-            raise oc_backend.SeatError(
-                f"❌ neon_forbidden_for_background: worker {a.worker!r} routes to antigravity "
-                f"for background row {a.row!r}",
-                oc_backend.EXIT_ERROR,
-                code="neon_forbidden_for_background",
-            )
         if not a.allow_concurrent_neon:
             raise oc_backend.SeatError(
                 f"❌ concurrent_neon_worker_requires_opt_in: worker {a.worker!r} routes to antigravity; "
@@ -708,16 +697,6 @@ def _run_quick(
             check_room = room if room is not None else Room.over(store)
             dry_base = oc_seat._require_room_session(check_room, a.fork_from, live=False)
             fork_base_engine = dry_base["engine"]
-            try:
-                background_seat_policy.check_launch(
-                    backend=fork_base_engine,
-                    own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
-                    source_seat=dry_base.get("seat"),
-                    source_row=dry_base.get("row"),
-                    path=provider_data_path,
-                )
-            except background_seat_policy.BackgroundSeatError as exc:
-                raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
             if fork_base_engine == "antigravity" and not a.allow_concurrent_neon:
                 raise oc_backend.SeatError(
                     f"❌ concurrent_neon_worker_requires_opt_in: fork base {a.fork_from!r} uses engine "
@@ -795,16 +774,6 @@ def _run_quick(
             assert target_store is not None and target_room is not None
             if a.route == "fork":
                 fork_base_row = oc_seat._require_room_session(target_room, a.fork_from, live=False)
-                try:
-                    background_seat_policy.check_launch(
-                        backend=fork_base_row["engine"],
-                        own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
-                        source_seat=fork_base_row.get("seat"),
-                        source_row=fork_base_row.get("row"),
-                        path=provider_data_path,
-                    )
-                except background_seat_policy.BackgroundSeatError as exc:
-                    raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
                 if fork_base_row["engine"] == "antigravity" and not a.allow_concurrent_neon:
                     raise oc_backend.SeatError(
                         f"❌ concurrent_neon_worker_requires_opt_in: fork base {a.fork_from!r} uses engine "
@@ -821,7 +790,6 @@ def _run_quick(
                     agent=a.worker,
                     model=None,
                     variant=None,
-                    neon_allowed=bg_neon_allowed,
                     concurrent_neon_allowed=bool(a.allow_concurrent_neon),
                     exclusions=excluded_families,
                     catalog=catalog,
@@ -950,7 +918,6 @@ def _run_quick(
                     agent=a.worker,
                     model=None,
                     variant=None,
-                    neon_allowed=bg_neon_allowed,
                     concurrent_neon_allowed=bool(a.allow_concurrent_neon),
                     catalog=eff_catalog,
                     env=env,

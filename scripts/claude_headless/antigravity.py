@@ -49,6 +49,8 @@ _SCRIPTS = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+from engine.operations import fillers as ops_fillers
+from engine.operations.fillers import DEFAULT_HALT_LOCK
 from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
 
@@ -1640,6 +1642,8 @@ class Native:
 
         if self.reader_error is not None:
             raise SendBusy("reader_failed", self.reader_error)
+        if self.process is None or self.process.returncode is not None:
+            raise SendBusy("process_gone", "native process has exited")
         identity = rpc_id or str(uuid.uuid4())
         frame = {"jsonrpc": "2.0", "id": identity, "method": method, "params": params}
         raw = (_canonical(frame) + "\n").encode("utf-8")
@@ -2388,6 +2392,7 @@ class Runtime:
         proc: Path = PROC,
         boot_id_path: Path = BOOT_ID_PATH,
         cgroup_root: Path = _CGROUP_ROOT,
+        halt_lock_path: Path | str = DEFAULT_HALT_LOCK,
     ) -> None:
         self.host = host
         self.builder = builder
@@ -2396,6 +2401,7 @@ class Runtime:
         self.proc = Path(proc)
         self.boot_id_path = Path(boot_id_path)
         self.cgroup_root = Path(cgroup_root)
+        self.halt_lock_path = Path(halt_lock_path)
         self.sessions: dict[str, Native] = {}
         self.spawn_lock = asyncio.Lock()
         self._hook_locks: dict[str, threading.Lock] = {}
@@ -2534,7 +2540,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Launch Neon generation 1 with canonical model/effort, private root prompt, always-materialized private workspace hooks (PreInvocation + PreToolUse), and resolved-path --add-dir gating for external/fork cwds (with legacy 5-arg builder compatibility); check neon_gate and forward caller_check, require_seat and start_args (incl. row) into sessions.start in one transaction, preserving exclusive kernel-attested job starts, transient-scope spawn, pre-exec versus post-spawn failed-start handling, synchronous ACP setup and cleanup.,
+    #   comment=Launch Neon generation 1 with canonical model/effort, private root prompt, always-materialized private workspace hooks (PreInvocation + PreToolUse), and resolved-path --add-dir gating for external/fork cwds (with legacy 5-arg builder compatibility); read host-owned halt.lock preflight outside spawn_lock and SQLite, check neon_gate and forward caller_check, require_seat, eff_preflight and start_args (incl. row and halt_recovery) into sessions.start in one transaction, preserving exclusive kernel-attested job starts, transient-scope spawn, pre-exec versus post-spawn failed-start handling, synchronous ACP setup and cleanup.,
     # ]
     async def launch(
         self,
@@ -2602,6 +2608,12 @@ class Runtime:
         if cwd is not None and (not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir()):
             raise ValueError(f"cwd must be an existing absolute directory: {cwd}")
 
+        eff_preflight: dict[str, Any] = dict(preflight) if isinstance(preflight, Mapping) else {}
+        eff_preflight["halt_lock"] = await asyncio.to_thread(
+            ops_fillers.read_halt_recovery_preflight,
+            self.halt_lock_path,
+        )
+
         async with self.spawn_lock:
             current_boot = _read_boot_id(self.boot_id_path)
             if current_boot is None:
@@ -2664,7 +2676,7 @@ class Runtime:
                     core_row=core_row,
                     caller_check=caller_check,
                     require_seat=require_seat,
-                    preflight=preflight,
+                    preflight=eff_preflight,
                     start_args=start_args,
                     native_source=_native_source,
                     catalog=eff_catalog,
@@ -2948,7 +2960,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Host-verified replace_deaf requires recovery and a live resident with unknown input, forwarding deaf_replacement to Core. Existing non-resident live replacement replays all frames with process=None and shares _prove_neon_drain before record_drained. Delegate to Host.truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus start_io (before optional setup_acp waits). Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
+    #   comment=Resume or load Neon through recorded generation, birth snapshot and native drain proof. Host-verified replace_deaf requires recovery and a live resident with unknown input, forwarding deaf_replacement to Core. Existing non-resident live replacement replays all frames with process=None and shares _prove_neon_drain before record_drained. Delegate off-loop via host.run_db to Host.truncate_superseded_stdout after nonresident drain commit and after successful successor record_process (published and not stop_requested) plus start_io (before optional setup_acp waits). Preserve Room deletion, CH-R and F3 admission, post-drain scope-clear CAS, private hooks and ACP setup.,
     # ]
     async def _attach(
         self,
@@ -3171,7 +3183,7 @@ class Runtime:
                         )
                     with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
-                    self.host.truncate_superseded_stdout(exec_id)
+                    await self.host.run_db(lambda: self.host.truncate_superseded_stdout(exec_id))
 
                 # Step 5: Core clears the old scope only after the admitted generation's drain.
                 with self.host.engine_store.write("state") as tx:
@@ -3302,7 +3314,7 @@ class Runtime:
             self.sessions[sid] = session
             await session.start_io()
             if published and not stop_requested:
-                self.host.truncate_superseded_stdout(exec_id)
+                await self.host.run_db(lambda: self.host.truncate_superseded_stdout(exec_id))
             if auto_setup and witness_dict is not None:
                 try:
                     await session.setup_acp(
@@ -4072,7 +4084,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.dispatch,
     #   slice_labels=opc-neon-host,opc-host-core,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read, neon_gate) plus internal generation-bound operation='_hook' (not in external ANTIGRAVITY_OPERATIONS): forbids IPC auto_setup/attested_peer/private keys, stop/drain internal provenance keys and resume/load caller cwd/system_prompt, constructs close/drain origin and kernel peer evidence internally, forwards socket-attested attested_peer strictly on operation='launch' and operation='resume', and answers every cut operation unknown_method.,
+    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read, neon_gate) plus internal generation-bound operation='_hook' (not in external ANTIGRAVITY_OPERATIONS): forbids IPC auto_setup/attested_peer/preflight/private keys, stop/drain internal provenance keys and resume/load caller cwd/system_prompt, constructs close/drain origin and kernel peer evidence internally, forwards socket-attested attested_peer strictly on operation='launch' and operation='resume', and answers every cut operation unknown_method.,
     # ]
     async def dispatch(
         self,
@@ -4089,7 +4101,7 @@ class Runtime:
         if operation == "_hook":
             return await self._handle_hook(**params)
         if operation in ("launch", "fork", "resume", "load"):
-            bad = [k for k in params if k in ("auto_setup", "attested_peer") or k.startswith("_")]
+            bad = [k for k in params if k in ("auto_setup", "attested_peer", "preflight") or k.startswith("_")]
             if bad:
                 raise SendBusy(
                     "invalid_argument",

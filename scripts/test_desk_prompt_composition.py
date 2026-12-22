@@ -2,7 +2,7 @@
 
 Exercises the real owners end-to-end on private tmp_path stores (zero live DB, zero live host,
 zero spawned native/OpenCode processes, zero HOME mutation):
-- real Store + Room + Desk + Mail + F1/F3/F6 fillers + background_seat_policy
+- real Store + Room + Desk + Mail + F1/F3/F6 fillers
 - real oc_seat.prepare_launch_inputs + _validate_engine_launch_choice + _compose_system_prompt
   + dispatch_two_tx + _start_engine_session + _resolve_prompt_source
 - real prompt_composer.compose + config/prompt_slots.toml + agents/memory/{desk,proxy}.md + overlays

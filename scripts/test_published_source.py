@@ -559,7 +559,6 @@ def test_latest_published_root_and_covered_python_readers_from_bound_snapshot(tm
 
     # Build real published-source harness containing the worktree's real covered reader modules at C0.
     reader_files = {
-        "scripts/background_seat_policy.py": (WORKTREE_REPO / "scripts" / "background_seat_policy.py").read_text(encoding="utf-8"),
         "scripts/oc_backend.py": "class SeatError(RuntimeError):\n    pass\n\ndef backend_for(ref):\n    return 'claude'\n",
         "scripts/claude_headless/__init__.py": "",
         "scripts/claude_headless/context.py": 'RUNTIME = "TEST_RUNTIME"\n',
@@ -620,7 +619,6 @@ mem_seats.start_seat(
     effort="medium",
     context_target=0.5,
     dispatch=fake_start,
-    check_policy=lambda **kw: None,
 )
 cfg = mem_config.load(user_path=run_dir / "no-user-overlay.json")
 fleet = oc_optimizer.once_over_prompt("brief-body")

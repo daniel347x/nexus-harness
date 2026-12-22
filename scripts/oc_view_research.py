@@ -243,7 +243,6 @@ def choose_boom_seat(
     ladder_role, _ = STAGE_LADDERS[role]
     if program is not None:
         read_program_exclusions(program, room=room)
-    neon_allowed = role != "finder"
     explicit_agent = str(agent or "").strip() or None
     try:
         return posture.choose_seat(
@@ -252,7 +251,6 @@ def choose_boom_seat(
             explicit_agent,
             model,
             variant,
-            neon_allowed,
             refused=refused,
             room=room,
             catalog=catalog,
@@ -498,7 +496,7 @@ async def run_stage_seat(
 #   id=oc-view-research@start_one,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Dispatch one carried selected stage through actual prepared launch inputs and the existing native owner, with real provider catalog, explicit exclusions, point-of-use row/launcher and job intent; return the actual session without reselection or replay.,
+#   comment=Dispatch one carried selected stage through actual prepared launch inputs and the existing native owner, with real provider catalog, explicit exclusions, point-of-use row and job intent; return the actual session without reselection or replay.,
 # ]
 def _start_one(
     launch,
@@ -506,7 +504,6 @@ def _start_one(
     socket,
     title,
     log_path,
-    launcher,
     default_row,
     attachment=None,
     target=None,
@@ -516,14 +513,11 @@ def _start_one(
     catalog=None,
 ):
     """Forward one selected choice, the real builder result and provider catalog unchanged."""
-    from background_seat_policy import Classification, check_launch
-
     eff_catalog = seat.load_provider_catalog() if catalog is None else catalog
     engine = seat._route_once(launch["agent"], launch["model"])
     prepared = seat.prepare_launch_inputs(
         engine, mode="quick", agent=launch["agent"], model=launch["model"], variant=launch["variant"],
     )
-    check_launch(backend=engine, own=Classification(row=default_row, launcher=launcher))
     body = f"Quick worker for socket {socket}"
     if attachment is not None:
         body += "\n" + attachment

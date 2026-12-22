@@ -29,8 +29,6 @@ import time
 import tomllib
 from typing import Any
 
-import background_seat_policy
-from background_seat_policy import BackgroundSeatError, Classification
 from engine import identity
 from engine.identity import IdentityRefused
 from engine.msg.store import InvalidEnvelope, Mail
@@ -642,13 +640,6 @@ def hand_over(
                 label=f"Room.session({target_sid})",
             )["data"]
             engine = str(target_sess["engine"])
-            try:
-                background_seat_policy.check_launch(
-                    backend=engine,
-                    own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.adopt"),
-                )
-            except BackgroundSeatError as err:
-                raise StandingError(err.code, str(err), exit_code=EXIT_REFUSED) from None
 
             if dry_run:
                 return {
@@ -723,16 +714,10 @@ def hand_over(
                 "carries": [c["id"] for c in seat_res["carries"]],
             }
 
-        # Fresh start (Path B): Unit 6 choose_seat -> single RB-3 backend_for -> check_launch -> Tx 1 -> Tx 2.
+        # Fresh start (Path B): Unit 6 choose_seat -> single RB-3 backend_for -> Tx 1 -> Tx 2.
         chooser_role = "manager" if role == "primary" else "standing"
         eff_ladder = (cfg.ladder or None) if agent is None else None
         eff_choose = choose_seat_fn or oc_seat_posture.choose_seat
-        try:
-            standing_neon_allowed = background_seat_policy.neon_allowed(
-                own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.start"),
-            )
-        except BackgroundSeatError as err:
-            raise StandingError(err.code, str(err), exit_code=EXIT_REFUSED) from None
         try:
             choice = eff_choose(
                 chooser_role,
@@ -740,7 +725,6 @@ def hand_over(
                 agent,
                 None,
                 None,
-                neon_allowed=standing_neon_allowed,
                 ladder=eff_ladder,
                 room=target_room,
                 catalog=eff_catalog,
@@ -760,14 +744,6 @@ def hand_over(
             engine = oc_backend.backend_for(route_target, announce=False)
         except oc_backend.SeatError as err:
             raise StandingError(err.code or "routing_failed", str(err), exit_code=EXIT_REFUSED) from None
-
-        try:
-            background_seat_policy.check_launch(
-                backend=engine,
-                own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.start"),
-            )
-        except BackgroundSeatError as err:
-            raise StandingError(err.code, str(err), exit_code=EXIT_REFUSED) from None
 
         if dry_run:
             return {
@@ -1081,16 +1057,12 @@ def recover(
                 continue
 
             try:
-                standing_neon_allowed = background_seat_policy.neon_allowed(
-                    own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.start"),
-                )
                 choice = eff_choose(
                     "standing",
                     None,
                     None,
                     None,
                     None,
-                    neon_allowed=standing_neon_allowed,
                     ladder=cfg.ladder,
                     room=target_room,
                     catalog=eff_catalog,
@@ -1100,10 +1072,6 @@ def recover(
                 if not route_target:
                     raise StandingError("missing_model", f"choose_seat returned neither agent nor model for {seat}")
                 engine = oc_backend.backend_for(route_target, announce=False)
-                background_seat_policy.check_launch(
-                    backend=engine,
-                    own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.start"),
-                )
                 start_fields = oc_seat.prepare_launch_inputs(
                     engine, mode="quick", agent=choice.agent,
                     model=choice.model, variant=choice.variant,
@@ -1137,7 +1105,7 @@ def recover(
                     cwd=start_fields["cwd"],
                     system_prompt=start_fields["system_prompt"],
                 )
-            except (SeatChoiceError, BackgroundSeatError, oc_backend.SeatError, StateRefused, StandingError) as err:
+            except (SeatChoiceError, oc_backend.SeatError, StateRefused, StandingError) as err:
                 code = getattr(err, "code", None) or "recover_start_failed"
                 outcomes.append({
                     "role": r,
@@ -1652,7 +1620,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-standing@main,
 #   slice_labels=opc-allocator-agent,opc-engine,opc-manager,
 #   kind=ast,
-#   comment=CLI entrypoint for Destination 2 `oc.sh standing` strictly implementing its 6 kept verbs (holder, hand-over, recover, stop, wait-on, check-in) over Room, Core sessions/messages, O0 operations writers, F5 deadlines, Unit 6 seat choice/background_seat_policy, and U2-P5 start/close with zero cut verbs, zero prefix sniffing, and zero live-path defaults.,
+#   comment=CLI entrypoint for Destination 2 `oc.sh standing` strictly implementing its 6 kept verbs (holder, hand-over, recover, stop, wait-on, check-in) over Room, Core sessions/messages, O0 operations writers, F5 deadlines, Unit 6 seat choice, and U2-P5 start/close with zero cut verbs, zero prefix sniffing, and zero live-path defaults.,
 # ]
 def main(
     argv: list[str] | None = None,
@@ -1799,7 +1767,6 @@ def main(
     except (
         StateRefused,
         IdentityRefused,
-        BackgroundSeatError,
         SeatChoiceError,
         oc_backend.SeatError,
         InvalidEnvelope,

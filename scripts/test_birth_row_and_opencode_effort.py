@@ -1,7 +1,7 @@
 """Phase A real-owner regressions for codebook/validator parity, Class A programmatic rows,
 OpenCode effort persistence, inherited fork facts, and executed fork --base --variant overrides.
 
-Every test uses real private SQLite stores, real Room, real F1 X1, real background_seat_policy,
+Every test uses real private SQLite stores, real Room, real F1 X1,
 real allocator_providers, and a strict loopback OpenCode HTTP server returning genuine empty 204
 No Content on valid Model.Ref POST /api/session/<id>/model. Zero live services, zero live store.
 """
@@ -28,7 +28,6 @@ for _p in (str(SCRIPTS), str(PANE)):
         sys.path.insert(0, _p)
 
 import allocator_providers  # noqa: E402
-import background_seat_policy  # noqa: E402
 import model_catalog  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_client  # noqa: E402
@@ -224,47 +223,23 @@ class _StrictLoopbackOpenCode:
 def test_imports_resolve_inside_worktree():
     repo_root = str(REPO.resolve())
     for mod in (
-        allocator_providers, background_seat_policy, oc_client, oc_seat,
+        allocator_providers, oc_client, oc_seat,
         oc_launch, oc_handoff, oc_engine, oc_usage_grok, oc_relay, state_sessions,
     ):
         resolved = str(Path(mod.__file__).resolve())
         assert resolved.startswith(repo_root), f"{mod.__name__} imported outside worktree: {resolved}"
 
 
-def test_codebook_has_three_new_foreground_rows_and_shared_validator():
+def test_codebook_has_three_new_rows_and_shared_validator():
     rows = allocator_providers.declared_rows()
     for code in ("PROMPT_AUTHOR", "MANAGER.sub", "MGR_TOOL.note_writer"):
         assert code in rows, f"missing codebook code {code}"
-        assert rows[code] is False, f"{code} must be foreground (False)"
-        assert allocator_providers.validate_row(code) is False
+        assert allocator_providers.validate_row(code) == code
 
-    assert allocator_providers.validate_row("MGR_TOOL") is True
+    assert allocator_providers.validate_row("MGR_TOOL") == "MGR_TOOL"
     for bad in (None, "", "BUILD.fake", 123, " PROMPT_AUTHOR "):
         with pytest.raises(ValueError):
             allocator_providers.validate_row(bad)
-
-    # background_seat_policy delegates to allocator_providers.validate_row preserving code + bool.
-    assert background_seat_policy._validate_row("PROMPT_AUTHOR", rows) is False
-    assert background_seat_policy._validate_row("MGR_TOOL", rows) is True
-    with pytest.raises(background_seat_policy.BackgroundSeatError) as exc:
-        background_seat_policy._validate_row("BUILD.fake", rows)
-    assert exc.value.code == "undeclared_background_row"
-
-    # Foreground codes admit Neon including as one-hop parent/source; MGR_TOOL refuses Neon.
-    for fg in ("PROMPT_AUTHOR", "MANAGER.sub", "MGR_TOOL.note_writer", "CONDUCTOR", "PREPASS.base", "CONDUCTOR.fork"):
-        assert background_seat_policy.check_launch(
-            backend="antigravity",
-            own=background_seat_policy.Classification(row=fg, launcher="oc_seat.quick"),
-            parent_row=fg,
-            source_row=fg,
-        ) == "foreground"
-    with pytest.raises(background_seat_policy.BackgroundSeatError) as bg_exc:
-        background_seat_policy.check_launch(
-            backend="antigravity",
-            own=background_seat_policy.Classification(row="HELPER.quick", launcher="oc_seat.quick"),
-            parent_row="MGR_TOOL",
-        )
-    assert bg_exc.value.code == "neon_forbidden_for_background"
 
 
 def test_oc_seat_cmd_rows_lists_exact_codebook_rows(capsys):
@@ -272,9 +247,9 @@ def test_oc_seat_cmd_rows_lists_exact_codebook_rows(capsys):
     parsed = ap.parse_args(["rows", "--json"])
     assert oc_seat.cmd_rows(parsed) == 0
     out = json.loads(capsys.readouterr().out)
-    expected = allocator_providers.background_work()["rows"]
+    expected = list(allocator_providers.declared_rows())
     assert out["ok"] is True
-    assert out["rows"] == {k: expected[k] for k in sorted(expected)}
+    assert out["rows"] == expected
 
     parsed_txt = ap.parse_args(["rows"])
     assert oc_seat.cmd_rows(parsed_txt) == 0

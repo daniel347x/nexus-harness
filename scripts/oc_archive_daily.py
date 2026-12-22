@@ -542,7 +542,7 @@ def write_daily_report(
 #   id=oc-archive-daily@_plan_and_cut_open_program,
 #   slice_labels=opc-archive,opc-trim,
 #   kind=ast,
-#   comment=Plans and applies the existing frozen-root cuts and protections, recording the current readable release before early returns and the program's nullable episode start at its first actual hold decision, including partial cuts.,
+#   comment=Plans and applies the existing frozen-root cuts and protections using Room's recorded running sessions for socket holds, recording the current readable release before early returns and the program's nullable episode start at its first actual hold decision, including partial cuts.,
 # ]
 async def _plan_and_cut_open_program(
     wf: Any,
@@ -561,7 +561,7 @@ async def _plan_and_cut_open_program(
     export_cut_fn: Callable[..., Any],
     previous: tuple[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Keep cut eligibility unchanged while recording current release and the first holding act."""
+    """Use recorded running sessions for socket holds; retain cut eligibility, release and hold-episode recording."""
     prog_handle = str(prog_row["id"])
     row: dict[str, Any] = {
         "program": prog_handle,
@@ -580,7 +580,7 @@ async def _plan_and_cut_open_program(
             row["first_held"] = _recorded_hold_start(previous, apply=apply, now_fn=now_fn)
         row["held_roots"].append(fact)
 
-    # Read logical-open sessions fail-closed; socket overlap applies even when process is not known.
+    # Read recorded running sessions fail-closed; socket overlap applies even when process is not known.
     try:
         open_sessions = _room_open_sessions(room, prog_handle)
     except DailyArchiveRefused as error:

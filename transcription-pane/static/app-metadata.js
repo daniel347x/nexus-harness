@@ -22,13 +22,14 @@
 //   id=opc-pane@opcAppMetadata,
 //   slice_labels=opc-app-surface,opc-pane,opc-marks,
 //   kind=ast,
-//   comment=The one page-boot metadata loader: adopts an injected opcAppMetadata untouched, otherwise performs the single GET /api/app/metadata, caches it, exposes a fail-loud get()/ready(), and clones the page's inert data-opc-defer template scripts sequentially so no consumer runs before the payload settles.,
+//   comment=The one page-boot metadata loader: adopts an injected opcAppMetadata untouched, otherwise performs the single GET /api/app/metadata, caches it, exposes fail-loud get()/ready() plus scriptsReady() (the promise settled once data-opc-defer template scripts finish loading or failing), and clones inert template scripts sequentially so no consumer runs before the payload settles.,
 // ]
 function installAppMetadata(global) {
   'use strict';
   const ENDPOINT = '/api/app/metadata';
   const DEFER_ATTRIBUTE = 'data-opc-defer';
   const BOOT_FLAG = '__opcAppMetadataBooted';
+  let scriptsBooted = null;
 
   function copyDeferredScript(script, doc, parent, anchor) {
     return new Promise(resolve => {
@@ -72,29 +73,48 @@ function installAppMetadata(global) {
 
   // Wait for the document to finish parsing, settle the metadata (a failed request still releases the
   // page's own scripts, which then report the missing metadata loudly at their first get()), and clone
-  // the page's inert scripts one at a time in their original order.
+  // the page's inert scripts one at a time in their original order. Returns the single boot promise
+  // exposed as opcAppMetadata.scriptsReady(), settled when the last deferred script has loaded or failed.
   function bootMetadataScripts(settleMetadata) {
+    if (scriptsBooted) return scriptsBooted;
     const doc = global.document;
-    if (!doc || typeof doc.querySelectorAll !== 'function' || typeof doc.createElement !== 'function') return;
-    if (global[BOOT_FLAG]) return;
+    if (!doc || typeof doc.querySelectorAll !== 'function' || typeof doc.createElement !== 'function') {
+      scriptsBooted = Promise.resolve();
+      return scriptsBooted;
+    }
+    if (global[BOOT_FLAG]) {
+      scriptsBooted = Promise.resolve();
+      return scriptsBooted;
+    }
     global[BOOT_FLAG] = true;
-    const run = () => {
-      Promise.resolve().then(settleMetadata).catch(() => null).then(() => activateDeferredScripts(doc));
-    };
-    if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', run, {once: true});
-    else run();
+    scriptsBooted = new Promise(resolve => {
+      const run = () => {
+        Promise.resolve().then(settleMetadata).catch(() => null)
+          .then(() => activateDeferredScripts(doc))
+          .catch(() => null)
+          .then(() => resolve());
+      };
+      if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', run, {once: true});
+      else run();
+    });
+    return scriptsBooted;
+  }
+
+  function scriptsReady() {
+    return scriptsBooted || Promise.resolve();
   }
 
   // A host that injected opcAppMetadata owns metadata here (Node acceptance VMs, an embedding page):
   // preserve that exact object and never fetch, so injected values are what every consumer reads.
   const injected = global.opcAppMetadata;
   if (injected && typeof injected === 'object') {
+    bootMetadataScripts(() => injected.ready());
     try {
       if (typeof injected.get !== 'function') Object.defineProperty(injected, 'get', {configurable: true, value: () => injected});
       if (typeof injected.ready !== 'function') Object.defineProperty(injected, 'ready', {configurable: true, value: () => Promise.resolve(injected)});
+      if (typeof injected.scriptsReady !== 'function') Object.defineProperty(injected, 'scriptsReady', {configurable: true, value: scriptsReady});
     } catch (_) { /* a frozen injected authority stays exactly as it was given */ }
     if (typeof module !== 'undefined' && module.exports) module.exports = injected;
-    bootMetadataScripts(() => injected.ready());
     return injected;
   }
 
@@ -102,7 +122,7 @@ function installAppMetadata(global) {
   let failure = null;
   let request = null;
 
-  const api = {ready, get, endpoint: ENDPOINT};
+  const api = {ready, get, scriptsReady, endpoint: ENDPOINT};
   global.opcAppMetadata = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 

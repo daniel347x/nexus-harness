@@ -1634,16 +1634,6 @@ def cmd_explain(
     dock = dock.strip()
     selection = list(reports_cfg.get("for") or ())
     seat_spec = _resolve_seat_spec(reports_cfg.get("writer"), engine_override=engine)
-    import background_seat_policy
-    from background_seat_policy import BackgroundSeatError, Classification
-
-    try:
-        background_seat_policy.check_launch(
-            backend=seat_spec["engine"],
-            own=Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain"),
-        )
-    except BackgroundSeatError as err:
-        return _emit_refusal(err.code, str(err), args)
 
     import oc_backend
     import oc_seat
@@ -2498,33 +2488,9 @@ def cmd_ask_proxy(
                         proxy_session = m1_grill["data"]["to"]
 
             if not proxy_session:
-                import background_seat_policy
-                from background_seat_policy import BackgroundSeatError, Classification
                 import oc_seat
 
                 seat_spec = _resolve_seat_spec((cfg.get("seats") or {}).get("proxy"), engine_override=engine)
-                parent_res = room.session(caller_id, live=False)
-                if parent_res.get("ok"):
-                    parent_data = parent_res.get("data") or {}
-                    parent_seat = parent_data.get("seat")
-                    parent_row = parent_data.get("row")
-                elif parent_res.get("code") == "not_found":
-                    parent_seat = None
-                    parent_row = None
-                else:
-                    raise StateRefused(
-                        str(parent_res.get("code") or "room_error"),
-                        str(parent_res.get("message") or f"Room.session({caller_id}) failed"),
-                    )
-                try:
-                    background_seat_policy.check_launch(
-                        backend=seat_spec["engine"],
-                        own=Classification(row="MGR_TOOL.desk", launcher="oc_desk.grill"),
-                        parent_seat=parent_seat,
-                        parent_row=parent_row,
-                    )
-                except BackgroundSeatError as err:
-                    raise StateRefused(err.code, str(err)) from None
 
                 import oc_backend
 

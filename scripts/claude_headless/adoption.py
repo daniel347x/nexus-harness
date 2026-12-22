@@ -259,7 +259,7 @@ def build(
 #   id=opc-adoption@start,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,opc-neon-host,
 #   kind=ast,
-#   comment=Start I/O tasks for all adopted Claude and Neon sessions built from engine.sqlite3 with zero sleep loops, zero receipt replay, and zero fabricated EOF, then read Room.running_sessions(engine='claude'|'antigravity', live=False) to delegate missed superseded stdout retirement (including fully drained running rows omitted by adopt_all) to Host.truncate_superseded_stdout.,
+#   comment=Start I/O tasks for all adopted Claude and Neon sessions built from engine.sqlite3 with zero sleep loops, zero receipt replay, and zero fabricated EOF, then read Room.running_sessions(engine='claude'|'antigravity', live=False) to delegate missed superseded stdout retirement (including fully drained running rows omitted by adopt_all) off-loop via host.run_db to Host.truncate_superseded_stdout.,
 # ]
 async def start(host: Any) -> None:
     """Start ordinary I/O for every session queued by adoption.build, then reconcile missed running stdout retirement."""
@@ -299,4 +299,4 @@ async def start(host: Any) -> None:
                 continue
             exec_id = item.get("id")
             if isinstance(exec_id, str) and exec_id:
-                truncate(exec_id)
+                await host.run_db(lambda eid=exec_id: truncate(eid))

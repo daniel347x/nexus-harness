@@ -277,6 +277,14 @@ def _sessions_route(handler: Any, tail: str, query: dict[str, str]) -> None:
             payload = reader.turns_payload(room, sid, position=position, client_rev=rev, after_seq=after_seq)
         _json(handler, 200, payload)
         return
+    if len(parts) == 3 and parts[1] == "turns":
+        msg_id = parts[2]
+        if not msg_id:
+            raise MarkBridgeError(400, "schema", "missing turn message id")
+        with _request_room(handler) as room:
+            payload = reader.turn_payload(room, sid, msg_id)
+        _json(handler, 200, payload)
+        return
     if len(parts) == 3 and parts[1] == "tools":
         call_id = parts[2]
         if not call_id:
@@ -292,7 +300,7 @@ def _sessions_route(handler: Any, tail: str, query: dict[str, str]) -> None:
 #   id=opc-v2@dispatch,
 #   slice_labels=opc-v2,opc-app-surface,
 #   kind=ast,
-#   comment=The V2 in-process dispatcher behind the main App handler's verified door: serves same-snapshot /v2 assets and Room-backed /api/v2 reads, including Programs view selection (24h default), on-demand program session paging, and include_also boolean filtering on /api/v2/reports. Uses the existing response funnel and names unknown V2 paths with 404 not_found.,
+#   comment=The V2 in-process dispatcher behind the main App handler's verified door: serves same-snapshot /v2 assets and Room-backed /api/v2 reads, including Programs view selection (24h default), on-demand program session paging, single-turn full-text reads (/sessions/<sid>/turns/<msg_id>), and include_also boolean filtering on /api/v2/reports. Uses the existing response funnel and names unknown V2 paths with 404 not_found.,
 # ]
 def dispatch(handler: Any, path: str, query: Any = "") -> bool:
     """Answer one V2 request through the main handler; True when this namespace owns the path."""

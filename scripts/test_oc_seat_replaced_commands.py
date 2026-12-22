@@ -194,7 +194,7 @@ def test_fork_fields_one_source_each(tmp_path):
             model=None,
             variant="high",
             title="worker fork",
-            row="impl",
+            row="IMPL.primary",
             target=0.8,
             no_auto_resume=False,
             queue=False,
@@ -581,54 +581,12 @@ def test_c5_second_chooser_deleted_and_dispatch_pins_ladder_rung(tmp_path, capsy
         store.close()
 
 
-def test_c5_quick_inherits_background_parent_blocks_neon_and_honors_freestanding_no_chinese(tmp_path):
-    """C5 + R7 + R4: cmd_quick passes one-hop parent seat/row into neon_allowed even with explicit program, and passes freestanding --no-chinese."""
+def test_c5_quick_honors_freestanding_no_chinese(tmp_path):
+    """C5 + R4: cmd_quick passes freestanding --no-chinese and refuses Chinese models (never swapped)."""
     store, room = _make_store_and_room(tmp_path)
     try:
-        _seed_program(store, "[ap:PRG205]", excluded=[])
-        _seed_session(
-            store,
-            sid="cc-bg-parent-205",
-            engine="claude",
-            role="allocator",
-            program=None,
-            model="anthropic/claude-opus-5-5",
-            seat="role:allocator",
-            holds_seat=1,
-        )
         real_catalog = allocator_providers.load_provider_data()
         host = _FakeHost("agy-never-205", store=store)
-
-        # Explicit Neon model under a background parent (role:allocator) refuses even when program is explicitly supplied.
-        bg_args = argparse.Namespace(
-            fork_self=False,
-            socket="[ap:SOCK205]",
-            program="[ap:PRG205]",
-            parent_seat="cc-bg-parent-205",
-            helper=True,
-            standing_role=None,
-            agent="quick-neon-xhigh",
-            model="antigravity/gemini-4-neon",
-            variant="xhigh",
-            ladder=None,
-            no_chinese=False,
-            fork_from=None,
-            before=None,
-            map=None,
-            no_map=True,
-            title="neon child of allocator",
-            row="HELPER.quick",
-            target=None,
-            no_auto_resume=False,
-            queue=False,
-            no_wait=True,
-            key="q:bg:205",
-            allow_gpt62=False,
-        )
-        with pytest.raises(oc_backend.SeatError) as exc_neon:
-            oc_seat.cmd_quick(bg_args, store=store, room=room, host=host, catalog=real_catalog)
-        assert exc_neon.value.code == "neon_forbidden_for_background"
-        assert host.calls == []
 
         # Freestanding --no-chinese with explicit Chinese model refuses not_proved (never swapped).
         free_args = argparse.Namespace(

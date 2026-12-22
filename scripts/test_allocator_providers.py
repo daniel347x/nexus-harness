@@ -34,28 +34,12 @@ def test_the_file_carries_the_contract_shape():
     assert isinstance(data["rules"]["no_chinese"], list)
     assert data["families"] and all(set(row) == {"family", "keys"} and row["keys"] for row in data["families"])
     assert isinstance(data["models"], dict) and data["models"]
-    assert set(data["background_work"]) == {"standing_roles", "rows", "launchers"}
-    assert data["background_work"]["standing_roles"] == {
-        "role:primary": False,
-        "role:inbox": True,
-        "role:desk": False,
-        "role:allocator": True,
-    }
-    assert data["background_work"]["rows"]["MGR_TOOL.desk"] is False
-    assert data["background_work"]["rows"]["MGR_TOOL.desk_report"] is False
-    assert data["background_work"]["rows"]["MGR_TOOL"] is True
-    assert data["background_work"]["launchers"]["memory.desk"] is False
-    assert data["background_work"]["launchers"]["oc_desk.run"] is False
-    assert data["background_work"]["launchers"]["oc_standing.start"] is False
-    assert data["background_work"]["launchers"]["oc_standing.adopt"] is False
-    assert data["background_work"]["launchers"]["memory.desk_report"] is False
-    assert data["background_work"]["launchers"]["memory.proxy"] is False
-    assert data["background_work"]["launchers"]["oc_desk.explain"] is False
-    assert data["background_work"]["launchers"]["oc_desk.grill"] is False
-    assert data["background_work"]["launchers"]["memory.claim-writer"] is True
-    assert data["background_work"]["launchers"]["memory.engine-daily"] is True
-    assert data["background_work"]["launchers"]["oc_engine.daily"] is True
-    assert data["background_work"]["launchers"]["oc_standing.watch"] is True
+    assert "background_work" not in data
+    assert isinstance(data["rows"], list) and data["rows"]
+    assert data["rows"] == sorted(data["rows"])
+    assert "MGR_TOOL" in data["rows"]
+    assert "MGR_TOOL.desk" in data["rows"]
+    assert "MGR_TOOL.desk_report" in data["rows"]
     assert set(data["peak_clocks"]) == {"zai", "opencode-go"}
     assert data["go_peak_models"] == ["deepseek-v4.1-flash", "deepseek-v4-pro"]
     assert data["providers"]["kimi"]["capabilities"]["start_gate"] == "unclosed_sessions"
@@ -212,12 +196,15 @@ def test_model_entry_returns_declared_window_and_never_synthesizes_when_absent(t
     assert "window" not in providers.model_entry("openai/gpt-unsourced", path=p)
 
 
-def test_background_work_returns_defensive_copy():
-    bw = providers.background_work()
-    assert bw["standing_roles"]["role:allocator"] is True
-    assert bw["standing_roles"]["role:primary"] is False
-    bw["standing_roles"]["role:allocator"] = False
-    assert providers.background_work()["standing_roles"]["role:allocator"] is True
+def test_declared_rows_and_validate_row():
+    rows = providers.declared_rows()
+    assert isinstance(rows, tuple) and rows
+    assert "MGR_TOOL" in rows and "MGR_TOOL.desk" in rows
+    assert providers.validate_row("MGR_TOOL") == "MGR_TOOL"
+    assert providers.validate_row("MGR_TOOL.desk") == "MGR_TOOL.desk"
+    assert not hasattr(providers, "background_work")
+    with pytest.raises(ValueError, match="undeclared_row"):
+        providers.validate_row("BUILD.fake")
 
 
 def test_policy_values_live_only_in_the_data_file():
@@ -230,7 +217,7 @@ def test_policy_values_live_only_in_the_data_file():
 @pytest.mark.parametrize("mutation,where", [
     (lambda data: data.pop("families"), "families"),
     (lambda data: data.pop("models"), "models"),
-    (lambda data: data.pop("background_work"), "background_work"),
+    (lambda data: data.pop("rows"), "rows"),
     (lambda data: data["models"].update({"bare-no-slash": {"family": "claude"}}), "models.bare-no-slash"),
     (lambda data: data["models"].update({"openai/gpt-6.1-sol#high": {"family": "gpt"}}), "models.openai/gpt-6.1-sol#high"),
     (lambda data: data["models"].update({"openai/gpt-6.1-sol": {"family": "nonesuch"}}), "models.openai/gpt-6.1-sol.family"),
@@ -244,10 +231,10 @@ def test_policy_values_live_only_in_the_data_file():
     (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=123), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
     (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=True), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
     (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=None), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
-    (lambda data: data["background_work"].pop("launchers"), "background_work"),
-    (lambda data: data["background_work"]["standing_roles"].update({"inbox": True}), "background_work.standing_roles"),
-    (lambda data: data["background_work"]["standing_roles"].pop("role:desk"), "background_work.standing_roles"),
-    (lambda data: data["background_work"]["rows"].update({"MGR_TOOL.finder": "yes"}), "background_work.rows.MGR_TOOL.finder"),
+    (lambda data: data.update(rows=[]), "rows"),
+    (lambda data: data.update(rows=["MGR_TOOL", "MGR_TOOL"]), "rows"),
+    (lambda data: data.update(rows=[" MGR_TOOL "]), "rows[0]"),
+    (lambda data: data.update(rows=[123]), "rows[0]"),
     (lambda data: data.update(schema="allocator-providers/99"), "schema"),
     (lambda data: data["families"][0].update(keys=[]), "families[0].keys"),
     (lambda data: data["rules"].update(no_chinese=["nonesuch"]), "rules.no_chinese"),

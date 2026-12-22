@@ -65,7 +65,7 @@ Register the adapter in `oc_subscriptions`, its schema/example entry and recorde
 
 Helpers choose among the subscription pools **by room left** through `choose_seat` (b1), which reads each candidate pool's own provider usage answer at the start act. R5's one rule does the spread; prompts and callers cite it rather than implementing another ranking.
 
-The chooser applies each program's temporary pool closures from `Room.allocator(program)` (`alloc_program_policy.closed_families`), `programs.excluded_families`, and the declared ladders (`alloc_ladders` / `alloc_ladder_rungs`). A failed or partial read is `not known` for that start, not free capacity. `sessions.pool` records the pool the start actually selected. Background admission uses `background_seat_policy` (`neon_allowed` / `check_launch`) as the sole home of Dan's Neon background ban, validating `config/allocator-providers.json`'s `background_work` table (`standing_roles`, `rows`, `launchers`) plus one-hop stored parent/fork-source `seat` and `row`, with zero dedicated database table.
+The chooser applies each program's temporary pool closures from `Room.allocator(program)` (`alloc_program_policy.closed_families`), `programs.excluded_families`, and the declared ladders (`alloc_ladders` / `alloc_ladder_rungs`). A failed or partial read is `not known` for that start, not free capacity. `sessions.pool` records the pool the start actually selected.
 
 Move on only for the chooser's named pre-effect refusal. A provider error after a session exists is not silently retried on a different pool. An explicit model choice still obeys the program's closures and admission.
 

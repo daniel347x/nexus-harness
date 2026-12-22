@@ -33,6 +33,7 @@ const glimpseView = (() => {
   const around = (() => { try { return window.parent !== window ? window.parent : null; } catch (_) { return null; } })();
   const aroundFn = name => { try { return typeof around?.[name] === 'function' ? around[name].bind(around) : null; } catch (_) { return null; } };
   let hostShown = !around, pageFrozen = false, pageDeparted = false, pendingRefresh = null;
+  let attachedOpenReadAloud = null;
   const refreshVisible = () => hostShown && !document.hidden && !pageFrozen && !pageDeparted;
   const refreshPoint = () => ({wall: Date.now(), mono: performance.now()});
   function refreshElapsed(start, now = refreshPoint()) {
@@ -797,6 +798,7 @@ const glimpseView = (() => {
     paintEmpty();
     paintMax();
     paintMenu();
+    syncReadAloud();
   }
 
   // ---- Copy MD: the whole held Markdown, exactly as the daemon returned it
@@ -934,6 +936,7 @@ const glimpseView = (() => {
     else if (act === 'docks' || act === 'groups') { close(); closePanels(); openSheet(act === 'docks' ? 'dock' : 'group'); }
     else if (act === 'paste') openPanel('paste');
     else if (act === 'options') openPanel('opts');
+    else if (act === 'aloud') openReadAloud();
     else if (act === 'where') { close(); void showAncestors(); }
     else if (act === 'writer') { close(); void findWriter(); }
     else if (act === 'find') { close(); openFind(true); }
@@ -1585,6 +1588,7 @@ const glimpseView = (() => {
   function openBoom() {
     toggleMenu(false); closePanels(); history?.closeAll(); closeSheet(); closeAncestors();
     $('boom').hidden = false;
+    syncReadAloud();
     if (!boom) {
       const api = globalThis.opcBoom;
       if (!api?.mount) { $('boom-host').textContent = 'Boom did not load (/boom.js): reload the page; the pane serves it from transcription-pane/static.'; return false; }
@@ -1593,7 +1597,7 @@ const glimpseView = (() => {
     void boom.show();
     return true;
   }
-  function closeBoom() { $('boom').hidden = true; boom?.hide(); }
+  function closeBoom() { $('boom').hidden = true; boom?.hide(); syncReadAloud(); }
   function fromBoom(handle) {
     closeBoom();
     return openHandle(handle, 'node', {from: 'outside', where: 'Boom'});
@@ -1624,6 +1628,7 @@ const glimpseView = (() => {
   function openDesk(ruling = null) {
     toggleMenu(false); closePanels(); history?.closeAll(); closeSheet(); closeAncestors(); closeBoom();
     $('desk').hidden = false;
+    syncReadAloud();
     if (!desk) {
       const api = globalThis.opcDeskHistory;
       if (!api?.mount) { $('desk-host').textContent = 'The Desk\'s decisions did not load (/desk-history.js): reload the page; the pane serves it from transcription-pane/static.'; return false; }
@@ -1634,11 +1639,52 @@ const glimpseView = (() => {
     void desk.show();
     return true;
   }
-  function closeDesk() { $('desk').hidden = true; desk?.hide(); }
+  function closeDesk() { $('desk').hidden = true; desk?.hide(); syncReadAloud(); }
   function fromDesk(handle) {
     closeDesk();
     return openHandle(handle, 'node', {from: 'outside', where: 'Desk decisions'});
   }
+
+  // @beacon[
+  //   id=opc-read-aloud@glimpseReadAloud,
+  //   slice_labels=opc-pane,opc-view,opc-read-aloud,
+  //   kind=span,
+  //   comment=View-to-host Read Aloud capability bridge (attachReadAloud, readAloudSpecFor): accepts a host-injected synchronous opener without looking up window.parent.opcReadAloud or loading a second player; admits only one rendered Anchor Point (resolution.kind === 'node', canonical_handle, non-empty markdown, !imageOnly, !selection.focus, !selection.estateOf, Boom and Desk hidden) with semantic identity 'wf:node:<uuid>' and exact numeric row.modified (or null).,
+  // ]
+  function readAloudSpecFor(held = state.held) {
+    if (typeof attachedOpenReadAloud !== 'function') return null;
+    if (boomOpen() || deskOpen()) return null;
+    if (!held || typeof held.markdown !== 'string' || !held.markdown.trim() || state.imageOnly) return null;
+    if (held.resolution?.kind !== 'node') return null;
+    const handle = typeof held.resolution.canonical_handle === 'string' ? held.resolution.canonical_handle.trim() : '';
+    if (!handle) return null;
+    if (held.selection?.focus || held.selection?.estateOf) return null;
+    const rows = Array.isArray(held.rows) ? held.rows : [];
+    const match = rows.find(row => row && row.uuid === handle);
+    const modifiedAt = typeof match?.modified === 'number' && Number.isFinite(match.modified) ? match.modified : null;
+    const title = (typeof held.resolution.title === 'string' && held.resolution.title.trim()) || held.label || handle;
+    return { identity: 'wf:node:' + handle, title, text: held.markdown, modifiedAt, gatheredTags: false };
+  }
+  function syncReadAloud() {
+    const hide = !readAloudSpecFor();
+    const btn = $('aloud'), menuBtn = $('menu-aloud');
+    if (btn) btn.hidden = hide;
+    if (menuBtn) menuBtn.hidden = hide;
+  }
+  function attachReadAloud(openFn) {
+    attachedOpenReadAloud = typeof openFn === 'function' ? openFn : null;
+    syncReadAloud();
+    return !!attachedOpenReadAloud;
+  }
+  function openReadAloud() {
+    toggleMenu(false);
+    const docSpec = readAloudSpecFor();
+    if (!docSpec || typeof attachedOpenReadAloud !== 'function') return false;
+    return attachedOpenReadAloud(docSpec);
+  }
+  // @beacon-close[
+  //   id=opc-read-aloud@glimpseReadAloud,
+  // ]
 
   // @beacon[
   //   id=opc-pane@glimpseStart,
@@ -1653,6 +1699,7 @@ const glimpseView = (() => {
       revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs', roots: rootsStore, device: embed, note,
       saved: savedViews(), editor: noteWindow, closeMenu: () => toggleMenu(false)});
     $('max').addEventListener('click', () => toggleMaximized());
+    $('aloud')?.addEventListener('click', () => { openReadAloud(); });
     wireMenu();
     // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots.
     globalThis.addEventListener?.('pagehide', () => { pageDeparted = true; pendingRefresh?.stop(); showStatus(); void history.flushOuter(true); });
@@ -1734,7 +1781,7 @@ const glimpseView = (() => {
   return {start: glimpseStart, state, choose, render, refresh, full, openPanel, closePanels, panelOpen, openFind, menuAct, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, returnPoint, restorePoint, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
     nodeHandle, findWriter, closeWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, openBoom, closeBoom, boomOpen, boom: () => boom, history: () => history, BOUND, BATCH, ROW_BOUND,
-    openDesk, closeDesk, deskOpen, desk: () => desk};
+    openDesk, closeDesk, deskOpen, desk: () => desk, attachReadAloud, readAloudSpecFor};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up

@@ -800,7 +800,7 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("agy-row-1", engine="antigravity", role="worker"),
-                start_args={"row": "SPEC.author"},
+                start_args={"row": "SPEC_AUTHOR.write"},
             )
             # Omitted / None row stays honestly NULL across all 3 engines.
             state_sessions.start(
@@ -824,13 +824,13 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
         room = Room(store)
         assert room.session("cc-row-1", live=False)["data"]["row"] == "IMPL.primary"
         assert room.session("ses_row_oc_1", live=False)["data"]["row"] == "ANALYST.tower"
-        assert room.session("agy-row-1", live=False)["data"]["row"] == "SPEC.author"
+        assert room.session("agy-row-1", live=False)["data"]["row"] == "SPEC_AUTHOR.write"
         assert room.session("cc-row-none", live=False)["data"]["row"] is None
         assert room.session("ses_row_oc_none", live=False)["data"]["row"] is None
         assert room.session("agy-row-none", live=False)["data"]["row"] is None
 
-        # 2. Malformed row rejected in X1(phase='gate') before _insert_row on all 3 engines.
-        for bad_idx, bad_val in enumerate(("", "   ", " IMPL.primary ", 123)):
+        # 2. Malformed or undeclared codebook row rejected in X1(phase='gate') before _insert_row on all 3 engines.
+        for bad_idx, bad_val in enumerate(("", "   ", " IMPL.primary ", 123, "BUILD.fake", "SPEC.author")):
             for eng, sid, pre, cc in (
                 ("claude", f"cc-bad-{bad_idx}", _ok_preflight(cfg), None),
                 ("opencode", f"ses_bad_{bad_idx}", None, oc_caller),
@@ -937,10 +937,10 @@ def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_
                 expected_generation=1,
                 boot_id="boot-1",
                 binding_sha256=hashlib.sha256(b"bind-agy-row-1-g2").hexdigest(),
-                start_args={"row": "MUTATED.row"},
+                start_args={"row": "IMPL.repair"},
             )
         assert room.session("agy-row-1", live=False)["data"]["generation"] == 2
-        assert room.session("agy-row-1", live=False)["data"]["row"] == "SPEC.author"
+        assert room.session("agy-row-1", live=False)["data"]["row"] == "SPEC_AUTHOR.write"
 
         # 5. config/field_ownership.toml parses cleanly and aligns sessions.row moment with birth-only cross-engine contract.
         toml_path = Path(__file__).resolve().parents[1] / "config" / "field_ownership.toml"

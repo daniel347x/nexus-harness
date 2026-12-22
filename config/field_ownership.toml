@@ -1942,7 +1942,7 @@ plane = "managed"
 table = "sessions"
 column = "row"
 owner_script = "F1 X1(phase='record')"
-moment = "once at session birth inside sessions.start state transaction from launch --row or fixed-purpose programmatic verb row validated against config/allocator-providers.json background_work.rows via allocator_providers.validate_row across all engines (nullable for historical rows, immutable on resume, zero SQL default)"
+moment = "once at session birth inside sessions.start state transaction from launch --row or fixed-purpose programmatic verb row validated against config/allocator-providers.json rows via allocator_providers.validate_row across all engines (nullable for historical rows, immutable on resume, zero SQL default)"
 
 [[fields]]
 block = "engine.state.sessions"

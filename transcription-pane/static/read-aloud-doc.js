@@ -219,7 +219,7 @@
   //   id=opc-pane@readAloudDoc.section,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=Standalone View sectioner: exact LF Markdown units with top-level list items and intact fences/tables, including oversized structured list items; plain oversized prose gains sentence cuts. Dynamic programming uses the written square-root target and costs. Cleaned titles retain continuation labels; image-only and tag inventories are empty, numeric prose is not. Only one indivisible unit may exceed the cap. Loaded in m.html and sessions.html (not index.html or glimpse.html); no live View button yet.,
+  //   comment=Standalone View and oversized-native sectioner: exact LF Markdown units with top-level list items and intact fences/tables, including oversized structured list items; plain oversized prose gains sentence cuts. Dynamic programming uses the written square-root target and costs. Cleaned titles retain continuation labels; image-only and tag inventories are empty, numeric prose is not. Only one indivisible unit may exceed the cap. Loaded in index.html, m.html, and standalone sessions.html (never glimpse.html).,
   // ]
   function section(input, { gatheredTags = false } = {}) {
     const text = canonical(input), plan = { text, chars: text.length, target: targetSize(text.length), sections: [],
@@ -325,7 +325,7 @@ Output only those lines, in section order, nothing else. Do not regroup, move, a
   //   id=opc-pane@readAloudDoc.prepare,
   //   slice_labels=opc-pane,opc-read-aloud,
   //   kind=ast,
-  //   comment=View's foundation API: await only hashing/cache lookup then paint deterministic sections at once; .titled updates titles/covers from one Haiku low skeleton-only note-writer call, and a failed call keeps the deterministic headings and reports its error to the player without caching it. Cache boundaries/titles by document-content SHA-256 on this device; section keys use caller-supplied stable document identity plus section text, shared across devices. Loaded in m.html and sessions.html for oversized native admission; no View opener wired yet.,
+  //   comment=View and oversized-native section preparation: await only hashing/cache lookup then paint deterministic sections at once; .titled updates titles/covers from one Haiku low skeleton-only note-writer call, and a failed call keeps the deterministic headings and reports its error to the player without caching it. Cache boundaries/titles by document-content SHA-256 on this device; section keys use caller-supplied stable document identity plus section text, shared across devices. Loaded in index.html, m.html, and standalone sessions.html (never glimpse.html).,
   // ]
   async function prepare({ identity, text: input, gatheredTags = false }, options = {}) {
     if (typeof identity !== 'string') throw new TypeError('Read Aloud needs a stable document identity string');

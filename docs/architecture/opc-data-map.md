@@ -268,14 +268,13 @@ flowchart LR
     subgraph READERS["All sessions.row Readers Converged Through Room"]
         F1_R["F1 X1 resume (_check_claude_gate)<br/>reads sessions.row strictly via Room.over(store) on active tx (X3/X4 send/X15 one-input hold deleted)"]
         F4_R["F4 oc_optimizer & engine/optimizer/store.py<br/>ANALYST.{wallclock,tower,veto} guards"]
-        F3_R["F3 background_seat_policy<br/>one-hop parent_row check (oc_seat, oc_desk, desk/store)"]
         DISP["Room clients: manager-v2/reader.py::session_meta · oc_seat.cmd_info<br/>oc_room · oc_telemetry · oc_view_sources"]
     end
 
     SCHEMA --> BIRTH & CLAUDE_ONLY
     TOML -. "matches Design §3.1" .-> BIRTH
     BIRTH --> ROOM_SESS
-    ROOM_SESS --> F1_R & F4_R & F3_R & DISP
+    ROOM_SESS --> F1_R & F4_R & DISP
 ```
 
 ## 5. `programs.title` ownership, single writer module, and converged `Room` readers

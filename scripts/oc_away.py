@@ -454,7 +454,7 @@ def _primary_conversations(room: Room) -> dict[str, dict[str, Any]]:
 #   id=oc-away@launch_writer,
 #   slice_labels=opc-away,opc-manager,
 #   kind=ast,
-#   comment=Choose a declared writer ladder (record: quick-neon-xhigh then quick-sol61-xhigh; Dan's: quick-opus56-xhigh then quick-neon-xhigh, never GPT) through the existing chooser and live background/start gates, moving to the next model on pre-M1 admission refusals in oc_seat._WALK_ADMISSION_REFUSAL_CODES. Launch one programless catch-up role through prepare_launch_inputs and dispatch_two_tx with a revision-scoped M1, actual job attestation and no primary completion ring.,
+#   comment=Choose a declared writer ladder (record: quick-neon-xhigh then quick-sol61-xhigh; Dan's: quick-opus56-xhigh then quick-neon-xhigh, never GPT) through the existing chooser and live start gates, moving to the next model on pre-M1 admission refusals in oc_seat._WALK_ADMISSION_REFUSAL_CODES. Launch one programless catch-up role through prepare_launch_inputs and dispatch_two_tx with a revision-scoped M1, actual job attestation and no primary completion ring.,
 # ]
 def launch_writer(
     store: Store,
@@ -466,26 +466,21 @@ def launch_writer(
     agents: Sequence[str] = RECORD_WRITER_LADDER,
     title: str = "Manager Mail catch-up writer",
 ) -> None:
-    import background_seat_policy
     import oc_backend
     import oc_seat
     import oc_seat_posture
-    own = background_seat_policy.Classification(row="MGR_TOOL.catch_up", launcher="oc_away.run")
-    allowed = background_seat_policy.neon_allowed(own=own)
     failures = []
     for agent in agents:
         try:
             model = oc_seat_posture.model_of_agent(agent)
             choice = oc_seat_posture.choose_seat(
                 role="catch-up", program=None, agent=agent, model=model, variant=None,
-                neon_allowed=allowed, exclusions=[], room=room,
+                exclusions=[], room=room,
             )
             engine = oc_seat._route_once(choice.agent, choice.model)
-            background_seat_policy.check_launch(backend=engine, own=own)
             inputs = oc_seat.prepare_launch_inputs(engine, mode="quick", agent=choice.agent,
                                                    model=choice.model, variant=choice.variant)
-        except (oc_seat_posture.SeatChoiceError, background_seat_policy.BackgroundSeatError,
-                oc_backend.SeatError) as exc:
+        except (oc_seat_posture.SeatChoiceError, oc_backend.SeatError) as exc:
             failures.append(str(exc))
             continue
         try:

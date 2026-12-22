@@ -816,7 +816,6 @@ def _start_run(
     close_session=None,
     send_notice=None,
     dispatch=None,
-    check_policy=None,
     resolve_backend=None,
     ingest_fn=None,
 ):
@@ -1103,7 +1102,6 @@ def _start_run(
                 host=host,
                 env=env,
                 dispatch=dispatch,
-                check_policy=check_policy,
                 resolve_backend=resolve_backend,
             )
             data = claims.mark_running_if_starting(run, receipt["execution_id"])
@@ -1136,7 +1134,6 @@ def cmd_claims_run(
     close_session=None,
     send_notice=None,
     dispatch=None,
-    check_policy=None,
     resolve_backend=None,
     ingest_fn=None,
 ) -> int:
@@ -1159,7 +1156,6 @@ def cmd_claims_run(
             close_session=close_session,
             send_notice=send_notice,
             dispatch=dispatch,
-            check_policy=check_policy,
             resolve_backend=resolve_backend,
             ingest_fn=ingest_fn,
         )

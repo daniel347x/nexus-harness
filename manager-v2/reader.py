@@ -1576,13 +1576,14 @@ def _rounds_all(room: Room, turn_items: dict[str, Any]) -> dict[str, Any]:
         excerpt = str(meta.get("excerpt") or "")
         head, tail = _turn_preview(excerpt)
         ts = int(float(meta["time"]) * 1000) if isinstance(meta.get("time"), (int, float)) else 0
+        meta_backend = meta.get("backend") if isinstance(meta.get("backend"), str) and meta.get("backend").strip() else None
         rows.append({
             "subject": subject,
             "session_id": sid,
             "session_name": entry.get("display_name") or label.get("title") or sid,
             "manager_session": entry.get("manager_session"),
             "program": entry.get("program"),
-            "runtime": entry.get("runtime"),
+            "runtime": entry.get("runtime") or meta_backend,
             "role": meta.get("role") or "assistant",
             "seq": meta.get("seq"),
             "ts": ts,
@@ -1823,6 +1824,45 @@ def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int
         "position": position_out,
         "source": source,
         "copy": meta.get("copy"),
+    }
+
+
+# @beacon[
+#   id=opc-v2@turn_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-read-aloud,
+#   kind=ast,
+#   comment=Serve /api/v2/sessions/<sid>/turns/<msg_id>: one turn's full text via session_turns (live or historical across Claude, OpenCode and Neon), 404 turn_not_found when absent; avoids excerpt truncation for Read Aloud.,
+# ]
+def turn_payload(room: Room, sid: str, msg_id: str) -> dict[str, Any]:
+    """`GET /api/v2/sessions/<sid>/turns/<msg_id>`: one turn's full text from its live or archived decoder."""
+    row = session_row(room, sid)
+    turns, _position, _total, _meta, source, copy, _marks = session_turns(
+        room, sid, row, None, include_turn_marks=False,
+    )
+    target_subject = f"turn:{sid}@{msg_id}"
+    matched: dict[str, Any] | None = None
+    for turn in turns:
+        subj = turn.get("subject")
+        if isinstance(subj, str) and (subj == target_subject or ("@" in subj and subj.split("@", 1)[1] == msg_id)):
+            matched = turn
+            break
+        if isinstance(turn.get("native_turn_id"), str) and turn["native_turn_id"] == msg_id:
+            matched = turn
+            break
+    if matched is None:
+        for turn in turns:
+            if turn.get("seq") is not None and str(turn["seq"]) == msg_id:
+                matched = turn
+                break
+    if matched is None:
+        raise MarkBridgeError(404, "turn_not_found", f"no turn {msg_id!r} in {sid}")
+    return {
+        "ok": True,
+        "available": True,
+        "session_id": sid,
+        "source": source,
+        "copy": copy,
+        "turn": matched,
     }
 
 

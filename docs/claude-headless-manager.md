@@ -590,9 +590,9 @@ An engage fork already at work on a very similar topic may take a follow-up requ
 `oc.sh ask ‹its id› --file F` (or `oc.sh steer --sid ‹its id› --asks --file F`) while open and within its context budget;
 otherwise start a new fork. Note that Dan's cuts (`[ap:U2PV19]`, `[ap:CDRNX9]`) retired steer
 offers, fallback-program routing, and inline steer notes (keep `oc.sh ask` offers and
-`oc.sh steer --asks`, with next-pause delivery by default and `--queue` only when explicit), and core-closed Manager sessions (`close_requested_at IS NOT NULL`)
-refuse `target_closed` rather than continuing (Cut 3 `[ap:CDRNX9]`; open/page-closed `NNN-x`
-sub-sessions and reopening `🔚` pages stay).
+`oc.sh steer --asks`, with next-pause delivery by default and `--queue` only when explicit).
+Stopped Manager sessions still accept Mail; purged targets refuse `target_deleted`.
+Page-closed `NNN-x` sub-sessions and reopening `🔚` pages remain distinct from recorded lifecycle and deletion.
 
 **Launcher commands (`claude_manager_headless.sh`):** from WSL (stdlib Python only; the host socket
 is a POSIX Unix socket; from a Windows shell, prefix with `wsl bash -lc "…"`):
@@ -704,15 +704,18 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 ## Conversation and process lifecycle contract
 
 **The pane targets conversations; a native process is their transport.** Selecting a registered
-ended Manager still permits archived Refine. On **Send** to an open session whose recorded process
-is `gone` (`close_requested_at IS NULL`), the App's `POST /api/claude/reconnect` (and
-`POST /api/claude/control` with `operation="resume_model"`) validates the `Room.session(sid)` row
-(`generation`, `close_requested_at IS NULL`, `process == 'gone'`, Claude or Antigravity engine) and
-delegates to **`oc_seat.resume_session`** (host-side `Host.reconnect` is deleted; `Unit 3 H6` and
+ended Manager still permits archived Refine. For an exact session target, Send attempts the
+existing admitted resume before Mail insertion when recorded stopped (all three engines), or
+when a Claude/Neon process is gone; purged targets refuse `target_deleted`. Role-target Send
+is a separate route. The App's `POST /api/claude/reconnect` and
+`POST /api/claude/control` with `operation="resume_model"` validate the `Room.session(sid)` row's
+expected generation, non-purged state and Claude or Antigravity engine. Reconnect additionally
+requires `process == 'gone'`; `resume_model` keeps its separate model request and resume admission.
+Both delegate to **`oc_seat.resume_session`** (host-side `Host.reconnect` is deleted; `Unit 3 H6` and
 `Unit 9 B1 C3` seams pending final changed-dependency check). Merely browsing/selecting never
-launches. Core-closed Manager sessions (`close_requested_at IS NOT NULL`) refuse rather than
-continuing (Cut 3 `[ap:CDRNX9]`; open/page-closed `NNN-x` sub-sessions and reopening `🔚` pages
-stay). Unmanaged history and other roles never gain pane resume authority.
+launches. A stopped Manager remains eligible for the existing admitted resume; a purged Manager
+is refused. Page closure and reopening `🔚` pages stay separate. Unmanaged history and other roles
+never gain pane resume authority.
 
 The recorded generation identifies one process incarnation; native conversation identity is
 separate. A lost Send reply does not authorize repeating its semantic input. Read actual

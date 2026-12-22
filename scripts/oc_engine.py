@@ -1376,7 +1376,6 @@ def _default_start_daily_seat(
         agent=DAILY_SEAT.get("agent"),
         model=DAILY_SEAT["model"],
         variant=DAILY_SEAT["effort"],
-        neon_allowed=False,
         ladder=None,
         room=room,
         catalog=eff_catalog,

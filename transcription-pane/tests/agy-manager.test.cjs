@@ -128,7 +128,7 @@ test('context-service, phone-composer and item-stars accept antigravity:agy- tar
   const rowUuid = '33333333-4444-4555-8666-777777777777';
   const starKey = `item:antigravity:${AGY_EXEC}@${rowUuid}`;
   const fnStart = STARS_SOURCE.indexOf('    function starReadingKey(key) {');
-  const fnEnd = STARS_SOURCE.indexOf('    // The entry alone:', fnStart);
+  const fnEnd = STARS_SOURCE.indexOf('\n    }\n', fnStart) + '\n    }\n'.length;
   assert.ok(fnStart > 0 && fnEnd > fnStart);
   const starReadingKey = vm.runInNewContext(STARS_SOURCE.slice(fnStart, fnEnd) + '\nstarReadingKey;', {});
   assert.deepEqual({...starReadingKey(starKey)}, {backend: 'antigravity', conversation: AGY_UUID, message: rowUuid, part: 'text'});

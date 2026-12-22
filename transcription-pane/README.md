@@ -3848,7 +3848,7 @@ the existing note and accepted blocks recoverable; the in-flight request is trac
 quiet restarts.
 
 **OpenCode route:** `note_writer.write` also accepts an explicit `provider/model` and effort, calling the
-stateless `POST /api/experimental/generate/text` directly through `backend_for` and `background_seat_policy`
+stateless `POST /api/experimental/generate/text` directly through `backend_for`
 with no tools, MCP, session or transcript. This public route returns text only (usage, account, and native
 cancellation receipt remain unavailable, and the model is labelled requested rather than independently
 echoed), failing loudly on errors.
@@ -3891,14 +3891,23 @@ A **↩** on the head of every settled message with an identity (desktop: first 
 The TypingMind widget's Read Aloud, rebuilt for the conversation viewer: a turn is **rewritten for listening**, saved,
 and read by ElevenLabs in a pop-over player.
 
-- **Where:** 🔊 in the second slot of the head's fixed rail (↩ · 🔊 · ● · 📝 · ☆ · ⋯) on every user and assistant message (shown on hover or keyboard focus; not on
-  tool rows or a message still streaming), on the desktop viewer for both backends, and on each thinking block's header
-  there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button).
-- **From the rounds list:** a readable row (one whose whole message carries a uuid) gets a **🔊** before its **⋯** (or
-  where the ⋯ would sit): it reads that exact message and never jumps, holds or marks; the row's **⋯** menu leads with
-  the same **🔊 Read aloud**. The list's head carries **🔊 Play unread**: the earliest unread completed reply in the
-  ledger, then Next unread; with nothing unread it opens nothing and writes nothing. Both are drawn only where the
-  player is loaded, and opening either writes no read mark.
+- **Where:** 🔊 on every markable user and assistant turn in V2 Conversation (`v2-conversation-core.js`, both desktop and `/m`), on each `<details class="v2-thinking"><summary>` header whenever `turn.thinking` is non-empty (both desktop and `/m`, calling `part: 'thinking:0'`, `sourceKind: 'conversation'`, `playlist: null`, `preventDefault()` so `<details>` stays as it is), on every speakable row in V2 Rounds / ★ Starred (`v2-rounds-pane.js`, skipping tool calls in `All` scope), in the Rounds header (`▶ Play unread` in `This conv` when `unread_count > 0`, `▶ Play` in `All` when speakable items exist), and in **View** (`#g-aloud` beside ★ Saved views and `#g-menu-aloud` in ⋯) whenever one rendered Anchor Point is on screen in `/m` or the desktop App.
+- **One player per top window (desktop and `/m`):** on the desktop, `index.html` loads `read-aloud-doc.js` before
+  `read-aloud.js` and is the sole `opcReadAloud` owner, injected into `#claude-sessions-frame` through
+  `opcDesktopView.attachReadAloud` once the frame's deferred scripts settle (`opcAppMetadata.scriptsReady()`). Embedded
+  `sessions.html` routes Chat, Rounds, and Claude-mode View through that injected owner (keeping its local player only
+  when `/sessions` is opened standalone), so Chat and View share one `HTMLAudioElement` and never speak at once even
+  across a Claude ↔ OpenCode layout switch. On `/m`, `m.html` is already the single owner, and `.ra-overlay` stays
+  visible over an expanded or maximized View.
+- **View single Anchor Point (`openViewDocument`):** each host (`m.js`, `sessions.js`, `app.js`) attaches a synchronous
+  opener to `opcGlimpseView.attachReadAloud` via `opcAppMetadata.scriptsReady().then(attach)` (no `read-aloud.js` inside
+  `glimpse.html`, no `window.parent.opcReadAloud` lookup; callback survives `pagehide`/`pageshow` bfcache restores). `readAloudSpecFor` admits only one
+  rendered Anchor Point (`resolution.kind === 'node'`, non-empty `canonical_handle` and Markdown, not image-only, not a
+  focused subtree row or named estate, Boom and Desk hidden), keyed by stable semantic identity
+  `'wf:node:' + canonical_handle` with exact numeric `row.modified` or `null` and zero `/api/read-aloud/context` calls.
+  A single-section Anchor Point (`<= 24,000` chars or one indivisible unit) starts playing immediately; two or more
+  sections open on the Contents sheet. Standalone `/glimpse.html` keeps 🔊 hidden.
+- **From the V2 Rounds & ★ Starred pane (`v2-rounds-pane.js`):** every readable row carries **🔊**, opening that message through `phoneV2ReadAloud` / `desktopV2ReadAloud` without marking it read. In `This conv`, the header shows **▶ Play unread** whenever `unread_count > 0`, opening the earliest unread Manager assistant prose turn with an immutable `buildRoundsPlaylist` (`kind: 'rounds'`, anchored to that `sessionId` and `currentSubject`). In `All` (★ Starred), the header shows **▶ Play** whenever at least one speakable `turn:` entry is visible (tool calls are skipped), opening with an immutable `buildItemsPlaylist` (`kind: 'items'`, capturing the visible displayed list at open time, `◂ Previous` / `Next ▸`, `Auto-play next`, `{ time, conversation }` lead-in, full saved body via `marksClient.fetchNote`, and zero read marks). Archived Starred items whose Room session row is gone read their engine from `meta.backend` (projected by `manager-v2/reader.py:_rounds_all` and `read-aloud.js:buildV2TurnSpec`, with zero prefix inference). Switching the UI pane to another session or `This conv ↔ All` mid-reading leaves active playlists bound to their original captured session/list; every `go()` advance constructs a fresh per-reading playlist closure anchored to `next.subject`, and any `postMark`, `fetchRounds`, or `fetchNote` failure rejects loudly without returning `'All read'` or advancing. Dead listening hooks in unloaded `item-stars.js` (`itemsPlaylist`, `listenFrom`, `opc-pane@starredListening`) are removed (`starReadingKey` retained for `agy-manager.test.cjs`).
 - **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
   conversation before this message · rewriting · synthesizing part N of M · playing), the elapsed time, then the spoken
   text in bordered **paragraph-sized tap blocks**, with real `##`/`###` section headings (the playing block highlighted),
@@ -3946,17 +3955,21 @@ and read by ElevenLabs in a pop-over player.
   available within the existing LRU cache. Reload the pages after the guarded pane-server restart for this update;
   native iPhone timing and sound still require device acceptance.
 - **Block continuity after an interruption:** normal next blocks request playback on the same unlocked element without
-  waiting for a delayed metadata event; nonzero seeks still wait for their exact position. A queued old-source pause
-  cannot overwrite the state of a new block already playing. Returning to the foreground or restoring the page retries
-  an interrupted part at its current position, not from the beginning; it never restarts a deliberately paused, stopped
-  or closed reading. Native Media Session Play, Pause and Stop use those same intents. An interrupted optional lead-in
-  is skipped so it cannot hold the body; playlist completion and read marks still require a genuine played end.
-  There is no replay timer. If iOS refuses the recovery play, the status says so and ▶ retries.
-  A rewrite pass's existing time budget counts visible-page time, not a locked or backgrounded page's suspended time;
-  the same producer continues its next pass rather than regenerating earlier speech. Visible stalls still time out,
-  and Cancel/Regenerate still abort deliberately. This cannot recover a page iOS has evicted or a provider stream it
-  has actually destroyed; saved partial readings and their error remain available. Run a guarded pane-server restart, then reload the phone and desktop pages
-  to activate; real iPhone app-switch and lock/unlock behavior still needs device acceptance.
+  waiting for a delayed metadata event (skipping `currentTime` assignment on a fresh zero-offset `src` and calling
+  synchronous `audio.load()` when resetting from an ended, errored, or forced-reload state); nonzero seeks still wait
+  for their exact position. `P.waitingPlay` is ticket-scoped so a superseded switch cannot latch Play, `load(i) === null`
+  surfaces a clean load error instead of a `TypeError`, and pre-swap overshoot checks read only the target part's own
+  duration. A queued old-source pause cannot overwrite the state of a new block already playing; `onpause` clears playing
+  state even when `audio.ended` is true, and Play (`resume()`) / block tap (`jump()`) / event-only foreground recovery
+  (`visibilitychange`, `pageshow`, `audioSession` `interrupted → active`) recover ended or interrupted sources at their
+  live `audio.currentTime` (`resumeOffset()`), never rewinding partial playback or overriding Pause or Stop. Native Media
+  Session Play, Pause and Stop use those same intents. `−10s` and negative `currentTime` clamp cleanly to `0:00`; `+10s`
+  on an unmeasured final chunk clamps to end and is a no-op once finished. Lead-ins start only after an `/item` hit or
+  `/context` success (or no-context) so failed context reads bill zero `/cue`; `pageshow` preserves an actively playing
+  lead-in cue (`!audio.paused`) and drops only paused/interrupted cues. The direct voice picker diffs its option
+  signature so 250 ms ticks do not rebuild `<select>` DOM. There is no replay timer or watchdog; if iOS refuses the
+  recovery play, the status says so and ▶ retries. Run a guarded pane-server restart, then reload the phone and desktop
+  pages to activate; real iPhone app-switch and lock/unlock behavior still needs device acceptance.
 - **Contents:** at least two saved `##` topics/useful indented `###` subsections add a 44 px bar below the title with
   the current position/title. Its sheet covers the text, not the transport; rows are at least 56 px, with Play from
   the start and Close Contents (Esc closes Contents first). Each topic addresses the exact first tap block carrying
@@ -4037,9 +4050,17 @@ and read by ElevenLabs in a pop-over player.
   subscription writer with no key, the routers with their key, all with the existing bounded retry), with the one resolver's effective Refine
   settings (`opcRefineResolver` everywhere; the desktop conversation frame passes the editor's own `opcRefineSettings`,
   itself a delegate) and the same whole/budgeted history choice. **Context:** the
-  conversation's prose **before** the clicked message (`GET /api/read-aloud/context`: Refine's own context readers with
-  a `before` cut: `ClaudeReader.context`, `ClaudeFacade.context`, `OpenCodeManagers.history`), for any Claude main path
-  (Managers, workers, quick workers, stored history) and any OpenCode session; a subagent's view has none and says so.
+  conversation's prose **before** the clicked message (`GET /api/read-aloud/context?session=<sid>&before=<msg>`,
+  optional `historyMode` and `budgetBytes`), resolved through `Handler._source(sid)` and `note_context.before` for live
+  and archived Claude (`cc-…`, `cc-…/agent-…`), OpenCode (`ses_…`), and Neon (`agy-…`) sessions. **Shared V2 opener &
+  full text:** phone (`m.js:phoneV2ReadAloud`) and desktop (`sessions.js:desktopV2ReadAloud`) are thin host adapters over
+  `opcReadAloud.openV2Turn` / `buildV2TurnSpec`, sharing one canonical `conversationKey(backend, sid)` (bare UUID for
+  Claude and Neon, `:` for Claude subagents, `ses_…` for OpenCode, matching disk items and `starReadingKey`), epoch-second
+  timestamps, and explicit `sourceKind: 'conversation' | 'starred'` passed at every call site (`v2-conversation-core.js`,
+  `v2-rounds-pane.js`). When a Rounds or Starred item carries only an excerpt, `open()` unlocks `Audio` synchronously and
+  `resolveText(target, signal)` (shared with `prepare()`, fenced by `AbortSignal` and generation) loads the full body from
+  `GET /api/v2/sessions/<sid>/turns/<msg_id>` (`manager-v2/reader.py:turn_payload`) or
+  `GET /api/v2/notes/turn/<id>?include_captured=1` (`note.captured_body.text`) rather than rewriting the truncated excerpt.
   No dictionary or draft blocks.
 - **A long turn is rewritten in passes** (`read-aloud.js` `splitPasses`, `rewrite`), so the voice starts after the first
   pass instead of the whole rewrite. Up to 1,200 characters it is one pass, exactly the single rewrite. Longer: about 700
@@ -4082,8 +4103,8 @@ and read by ElevenLabs in a pop-over player.
   The desktop Prompt editor can still restore/edit each part separately.
 - **Saved results:** on the pane server, `~/.local/state/opencode-companion/read-aloud/` (`items/<id>.json`: the text,
   its parts, the voice and how it was made; `audio/<id>/<n>.mp3`, with explicit voice variants at
-  `audio/<id>/v/<synthesis identity>/<n>.mp3`), keyed by backend + conversation + message + part
-  (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
+  `audio/<id>/v/<synthesis identity>/<n>.mp3`), keyed by backend (`claude`, `opencode`, `antigravity`, `view`) +
+  canonical conversation (`conversationKey`) + message + part (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
   incomplete item that grows; each pass gets its own parts, the first one short, and parts never move, so a replay reuses
   every MP3); one whose rewrite stopped part-way (a closed page, a failure, Cancel) is rewritten again on the next click,
   and a pass from a run that was replaced meanwhile (another tab) is refused. A second click replays at once; a message that changed since is flagged. Bounded: least
@@ -4149,8 +4170,8 @@ and read by ElevenLabs in a pop-over player.
     unexpected generation recovers with a full GET **without `since`**, never `since=0`. Initial saved lookups and
     compatible older full replies remain full; there is no extra poller or player.
   - **View sections** are ordinary saved items with `{backend: 'view', conversation: 'doc-<16 lowercase hex of document identity>',
-    message: 'sec-<24 lowercase hex of section text>', part: 'text'}`. The document identity stays stable across edits;
-    the document-content hash is separate. This foundation does not yet put a Read Aloud button in View.
+    message: 'sec-<24 lowercase hex of section text>', part: 'text'}`. The document identity (`wf:node:<canonical_handle>`
+    for one Anchor Point) stays stable across edits; the document-content hash is separate.
   - **Cue clips:** POST `{schemaVersion: 1, text}` (nonempty, at most 240 characters) returns one MP3 with the audio route's
     `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
     one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
@@ -4168,8 +4189,8 @@ and read by ElevenLabs in a pop-over player.
     carry an explicit audition voice; ordinary callers omit it and replay the original. Another device's pinned reading
     is not invalidated by a voice switch. Both cache paths retain the same LRU owner and genuine replacement checks.
 - **Document sectioner API and player admission:** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
-  The phone and desktop conversation pages load it before the existing player for native long-source admission. It owns
-  no player, DOM or shell bridge; this does not add a live View opener/host. `section(text, {gatheredTags: false})` synchronously
+  `index.html`, `m.html`, and standalone `sessions.html` load it before the player for View documents and oversized native
+  admission (never `glimpse.html`). `section(text, {gatheredTags: false})` synchronously
   returns `{text, chars, target, sections, empty, message, titlesStatus}`. Its `text` is LF-normalized Markdown; all
   offsets and hashes use that same text. Each section has zero-based `index`, `start`, `end` (exclusive), exact `text`,
   `chars`, deterministic `title`, `covers` (initially empty), `minutes` (source characters / 1,200, rounded up) and
@@ -4388,11 +4409,13 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   Run a guarded pane-server restart, then reload the desktop App and `/m` to activate these browser assets.
 - **Layout (2026-11-01, one header row):** one row of controls at the very top, in every mode and width: ‹ · *the name of
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
-  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
+  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) ·
+  **🔊 Read aloud** (when hosted in `/m` or the desktop App and one non-image Anchor Point is rendered; hidden on subtrees,
+  Docks, slice groups, estates, focused rows, Boom, Desk, image-only pages and standalone `/glimpse.html`) · **⋯** ·
+  maximize (below, under *View history*).
   Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
-  ★ Saved views, 💥 Boom, ⚖️ Desk decisions, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
-  Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
-  part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
+  ★ Saved views, 💥 Boom, ⚖️ Desk decisions, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *★ Save this view*, *🔊 Read aloud* (same single-Anchor-Point visibility), *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
   daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
   Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Saved views, Boom, Docks, Slice groups and
   Paste, one tap each. Phone and desktop share this; the desktop is denser.
@@ -7057,18 +7080,7 @@ area, at most one line taller; and a reply narrowed a pixel at a time until its 
 a line lower at the right over no text, exactly one line taller, no line above rewrapped. Where B places the ● it
 measures its ink (canvas `measureText` on the glyph's baseline), not its glyph box, which is taller than the line. Every
 part of B fails on the code before it (a654dca); its size check fails on the smaller dot before it (fc7bed1).
-`read-aloud-next` loads the same actual pages with the actual `read-aloud.js` (every message a saved reading, one fixture
-audio element) over twenty rounds, four unread, the first above both loaded windows: in the player of a Manager's reply
-both buttons at the top, side by side, at least 44 px; Next unread playing the next unread reply and leaving the round as
-it was; ✓ Read & next writing exactly that round read and passing over a read round; with none after, the oldest unread
-before it, said on the note line, read whole by its position; the conversation brought to each round; the last unread
-round with Next unread disabled, then "All read"; one audio element for every reading; none of it in a Conductor's
-conversation. It fails on the code before the buttons. Its auto-play walk (each device): the switch off by default and
-kept across a reload; with it off a reply played out advances nothing; on, the countdown with its Cancel, then that reply
-written read and the next playing in the same element; Cancel, +10 s past the end and closing part-way marking and
-advancing nothing; the wrap with its notice; at the last unread "✓ Marked read · All read" and a stop. Its count walk:
-"Next unread · 3 more" against the pill's 4, then equal to the pill once the reply is read, falling with a write from
-the other device and rising when a round finishes. Those fail on the code before auto-play (6988bd7).
+`read-aloud-next` loads the real V2 `v2-rounds-pane.js`, `v2-conversation-core.js`, `v2-marks-client.js`, and `read-aloud.js` with inert fetch and one deterministic Audio element (replacing the retired V1 `read-aloud-next` and `starred-listening` suites, the latter removed from `run_browser_checks.py`): `▶ Play unread` and `A → B → C` Rounds walk with fresh per-reading closures, one-ahead preparation without opening, `below`-only spoken lead-ins, single `<audio>` reuse, conversation jump, Auto-play countdown and wrap to the oldest unread surviving a UI session + `This conv → All` switch mid-`postMark`, loud failure on `postMark`/`fetchRounds` (never `'All read'`), non-Manager hiding playlist controls, `★ Starred` (`All` scope) `▶ Play`, tool-call skipping, archived Neon `runtime: 'antigravity'`, `Next ▸` / `◂ Previous`, failed `fetchNote` rejecting loudly without advancing, Auto-play stopping at `End of the list` with zero mark writes, and thinking-block `🔊` opening `part: 'thinking:0'` with `turn.thinking` and `playlist: null`. Companion offline unit tests live in `manager-v2/tests/v2-rounds-playlist.test.cjs` and `manager-v2/tests/test_manager_v2.py` (`test_rounds_scope_all_projects_meta_backend_when_session_row_gone`).
 `rounds-list` loads the actual `/m` page and the actual desktop viewer with the actual `handle-links.js`, `item-stars.js` and
 `note-editor.js` against inert readers and an in-memory `/api/item-stars`: no handle in the rounds list is tinted; a tap
 (phone) or click (desktop) on an `[ap:…]` handle, a bare AP core or a short UUID in a round's preview jumps to that message

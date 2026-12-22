@@ -134,7 +134,7 @@ def close_covered(
 #   id=opc@oc_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Synchronous restart CLI: --close-covered reports closed/kept/failed from real Room and cmd_close with zero pop-up and exits nonzero on any failed close; all other verbs delegate to the single restart owner (which fires one non-blocking terminal topmost Windows pop-up on restart outcomes) with no new worker or wait loop.,
+#   comment=Synchronous restart CLI: --close-covered reports closed/kept/failed from Room reads and oc_seat.stop_session with zero pop-up and exits nonzero on any failed close; all other verbs delegate to the single restart owner (which fires one non-blocking terminal topmost Windows pop-up on restart outcomes) with no new worker or wait loop.,
 # ]
 def main(
     argv: Sequence[str] | None = None,

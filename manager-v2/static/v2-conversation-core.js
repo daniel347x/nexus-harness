@@ -146,7 +146,7 @@
   //   id=opc-v2@patchTurnNode,
   //   slice_labels=opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Keyed in-place turn DOM builder and patcher: never replaces an unchanged turn element, patches streaming prose/thinking/tools/marks in place without collapsing open thinking details or open tool drawers, defers prose replacement while text is selected, and renders Desk-stamped turns via renderDeskMessage.,
+  //   comment=Keyed in-place turn DOM builder and patcher: never replaces an unchanged turn element, patches streaming prose/thinking/tools/marks in place without collapsing open thinking details or open tool drawers, defers prose replacement while text is selected, passes explicit sourceKind:'conversation' and immutable rounds snapshots on turn 🔊 plus thinking-block 🔊 (part:'thinking:0', text:turn.thinking, playlist:null) inside <details class="v2-thinking"><summary>, and renders Desk-stamped turns via renderDeskMessage.,
   // ]
   function patchTurnNode(existingEl, sid, turn, ctx) {
     const doc = ctx.doc;
@@ -329,7 +329,20 @@
           aloudBtn.title = 'Read turn aloud';
           aloudBtn.onclick = e => {
             e.stopPropagation();
-            ctx.onReadAloud(el._v2TurnData || turn, { sessionId: sid });
+            const curTurn = el._v2TurnData || turn;
+            const roundsItems = typeof ctx.buildRoundsSnapshot === 'function' ? ctx.buildRoundsSnapshot(curTurn) : null;
+            ctx.onReadAloud(curTurn, {
+              sessionId: sid,
+              sourceKind: 'conversation',
+              ...(roundsItems ? {
+                playlistSpec: {
+                  kind: 'rounds',
+                  sessionId: sid,
+                  currentSubject: curTurn.subject,
+                  initialItems: roundsItems,
+                },
+              } : {}),
+            });
           };
           s.marksWrap.append(aloudBtn);
         }
@@ -363,16 +376,44 @@
         det.className = 'v2-thinking';
         det.open = !!ctx.thinkingAllOpen();
         const sum = doc.createElement('summary');
+        const sumLabel = doc.createElement('span');
+        sumLabel.className = 'v2-thinking-label';
+        sum.append(sumLabel);
+        let thinkAloudBtn = null;
+        if (typeof ctx.onReadAloud === 'function') {
+          thinkAloudBtn = doc.createElement('button');
+          thinkAloudBtn.type = 'button';
+          thinkAloudBtn.className = 'v2-mark-btn v2-thinking-aloud';
+          thinkAloudBtn.textContent = '🔊';
+          thinkAloudBtn.title = 'Read thinking aloud';
+          thinkAloudBtn.setAttribute('aria-label', 'Read thinking aloud');
+          thinkAloudBtn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            const curTurn = el._v2TurnData || turn;
+            if (!curTurn || !curTurn.thinking) return;
+            ctx.onReadAloud(curTurn, {
+              sessionId: sid,
+              sourceKind: 'conversation',
+              part: 'thinking:0',
+              text: curTurn.thinking,
+              playlist: null,
+            });
+          };
+          sum.append(thinkAloudBtn);
+        }
         const body = doc.createElement('div');
         body.className = 'v2-thinking-body';
         det.append(sum, body);
         s.thinkSlot.append(det);
         s.thinkDet = det;
         s.thinkSum = sum;
+        s.thinkSumLabel = sumLabel;
+        s.thinkAloudBtn = thinkAloudBtn;
         s.thinkBody = body;
       }
       const sumText = `Thinking (${M.fmtBytes(turn.thinking.length)})`;
-      if (s.thinkSum.textContent !== sumText) s.thinkSum.textContent = sumText;
+      if (s.thinkSumLabel.textContent !== sumText) s.thinkSumLabel.textContent = sumText;
       if (s.thinkBody.textContent !== turn.thinking) s.thinkBody.textContent = turn.thinking;
     } else {
       s.thinkSlot.hidden = true;
@@ -1170,6 +1211,32 @@
       onInspectTool: callbacks.onInspectTool || null,
       onReply: callbacks.onReply || null,
       onReadAloud: callbacks.onReadAloud || null,
+      buildRoundsSnapshot: curTurn => {
+        if (!isProseRound(curTurn) || !state.selectedId) return null;
+        const sid = state.selectedId;
+        const sess = state.selectedSession || {};
+        const sm = marksClient.getSessionMarks(sid);
+        const displayName = (typeof sm?.name === 'string' && sm.name.trim()) || sess.title || sid;
+        const runtime = state.engine || sess.runtime || sess.engine || null;
+        const seqs = [...state.turnDataBySeq.keys()].sort((a, b) => a - b);
+        const out = [];
+        for (const seq of seqs) {
+          const t = state.turnDataBySeq.get(seq);
+          if (!isProseRound(t)) continue;
+          out.push({
+            subject: t.subject,
+            session_id: sid,
+            session_name: displayName,
+            runtime: t.runtime || runtime,
+            role: t.role,
+            seq: t.seq,
+            ts: t.ts,
+            read: isTurnRead(t.subject, t.ts),
+            item_key: t.item_key || null,
+          });
+        }
+        return out.length ? out : null;
+      },
       onOpenView: callbacks.onOpenView || null,
       onItemMenu: callbacks.onItemMenu || null,
       onOpenDecision: callbacks.onOpenDecision || null,

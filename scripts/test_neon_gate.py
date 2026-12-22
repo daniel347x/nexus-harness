@@ -40,8 +40,6 @@ _REPO = Path(__file__).resolve().parent.parent
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import background_seat_policy  # noqa: E402
-from background_seat_policy import BackgroundSeatError, Classification  # noqa: E402
 from claude_headless import antigravity, channels, host as host_mod  # noqa: E402
 from claude_headless.client import Client, HostError  # noqa: E402
 from engine.desk import schema as desk_schema  # noqa: E402
@@ -912,28 +910,3 @@ def test_closed_gate_survives_real_host_sigkill(tmp_path: Path, capsys: pytest.C
                 os.kill(proc.pid, signal.SIGKILL)
                 proc.wait()
         shutil.rmtree(short_dir, ignore_errors=True)
-
-
-# ------------------------------------------------------------------ 8. Dan's Neon background ban intact
-
-
-def test_dan_neon_background_ban_intact() -> None:
-    for own in (
-        Classification(standing_role="role:inbox", row="MGR_TOOL.inbox", launcher="oc_standing.start"),
-        Classification(standing_role="role:allocator", row="MGR_TOOL.allocator", launcher="oc_standing.start"),
-        Classification(row="MGR_TOOL", launcher="memory.claim-writer"),
-        Classification(launcher="oc_standing.watch"),
-    ):
-        with pytest.raises(BackgroundSeatError) as exc:
-            background_seat_policy.check_launch(backend="antigravity", own=own)
-        assert exc.value.code == "neon_forbidden_for_background"
-
-    for own in (
-        Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.start"),
-        Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
-        Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain"),
-        Classification(row="MGR_TOOL.desk_report", launcher="memory.desk_report"),
-        Classification(row="MGR_TOOL.desk", launcher="oc_desk.grill"),
-        Classification(row="MGR_TOOL.desk", launcher="memory.proxy"),
-    ):
-        assert background_seat_policy.check_launch(backend="antigravity", own=own) == "foreground"

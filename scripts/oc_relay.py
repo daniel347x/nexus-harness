@@ -2079,7 +2079,6 @@ class Runtime:
             agent=agent,
             model=None,
             variant=None,
-            neon_allowed=True,
             room=room,
         )
         engine = oc_backend.backend_for(choice.model, announce=False)

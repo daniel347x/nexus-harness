@@ -42,7 +42,7 @@ KEY_PART = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 RUN_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")  # one multi-pass rewrite (the browser's random id); a pass appends only to its run
 BLOCK_CHARS = 600  # a long paragraph becomes several thumb-sized parts, never a third seek/alignment layer
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
-BACKENDS = ("claude", "opencode", "view")
+BACKENDS = ("claude", "opencode", "antigravity", "view")
 CUE_CHARS = 240
 # The settings section (ReadAloudSettings): the rewrite's own provider/model, beside elevenlabs.json.
 SETTINGS_PATH = CONFIG_PATH.parent / "read-aloud.json"
@@ -577,7 +577,7 @@ def mp3_seconds(size, output_format, bitrate=None):
 #   id=opc-pane@ReadAloudStore,
 #   slice_labels=opc-pane,opc-read-aloud,
 #   kind=ast,
-#   comment=Saved readings and View sections retain exact parts and MP3s (BACKENDS currently claude, opencode, view; antigravity rejected by check_key); passes append stable parts with optional since replies. Defaults bitrates and cache ceiling come from the shared models catalog. A lazy item/audio-size index avoids rescanning per synthesis and counts every voice variant; every use is recorded on the item's own file at the act. Parts keep continuity and saved synthesis choices; explicit voiceId caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
+#   comment=Saved readings and View sections retain exact parts and MP3s (BACKENDS: claude, opencode, antigravity, view; canonical bare-uuid for claude/antigravity, ses_ for opencode, doc-/sec- for view); passes append stable parts with optional since replies. Defaults bitrates and cache ceiling come from the shared models catalog. A lazy item/audio-size index avoids rescanning per synthesis and counts every voice variant; every use is recorded on the item's own file at the act. Parts keep continuity and saved synthesis choices; explicit voiceId caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):

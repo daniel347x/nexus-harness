@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-tripwire` (cross-tagged `opc-history` on `halt_in_force`, `opc-pty` on `plan_freeze`, `opc-runtime-code` on `install`).
 **Related diagrams:** [backup and custody](opc-backup.md) (`opc-backup`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [runtime code and memory cap](opc-runtime-code.md) (`opc-runtime-code`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_tripwire.py`, `scripts/oc_tripwire_drill.py`, `scripts/windows/oc_tripwire_watch.ps1`, `scripts/oc_memory_cap.py`, `scripts/memory_cap_{exec,host}.py`, `scripts/systemd/oc-memory-cap-watch.service`, `scripts/systemd/journald-oc-oom.conf`, `config/command_memory_cap.json`, `config/field_ownership.toml`, `scripts/engine/operations/{schema,store,fillers}.py`, `scripts/oc_seat.py`, `scripts/engine/identity.py`; `O6`, `O9`/`O10`, `M3`, `J1`/`J2`, and Dan Cut 6 `[ap:CDRNX9]` applied).
+**Status:** Replaced whole against merged `2a578068a` source and updated §2 for wired tripwire halt-recovery (`[ap:FR3XSC]`, `[ap:HH6HI5]` rev 3, `[ap:K321HV]`: `scripts/oc_tripwire.py`, `scripts/oc_seat.py`, `scripts/claude_headless/host.py`, `scripts/claude_headless/antigravity.py`, `scripts/oc_launch.py`, `scripts/oc_handoff.py`, `scripts/engine/state/sessions.py`, `scripts/engine/operations/fillers.py`; `O6`, `O9`/`O10`, `M3`, `J1`/`J2`, and Dan Cut 6 `[ap:CDRNX9]` applied).
 
 The tripwire detects sentinel loss on Linux and Windows, freezes already-running agent scopes and zone-local processes, pauses `pause`-class scheduled units from ONE pinned unit registry (`config/field_ownership.toml` `[[units]]`), interrupts active Claude and OpenCode turns (recording Neon honestly as `not_available` per Dan Cut 6 `[ap:CDRNX9]`), and lets the Manager (`role:primary`) and its recovery worker operate through the ordinary memory-capped shell and CLI (**Route (a)**) while halted.
 
@@ -42,17 +42,36 @@ flowchart TB
     REQ --> WRES
 ```
 
-## 2. `X-13` halted-recovery delivery (`F8` `X1`/`X21` in `scripts/engine/operations/fillers.py`)
+## 2. `X-13` halted-recovery admission & delivery (`[ap:HH6HI5]` rev 3 · `F8` `X1`/`X21`)
 
 ```mermaid
 flowchart LR
-    HL["/var/lib/oc-tripwire/halt.lock<br/>read outside SQLite by read_halt_recovery_preflight<br/>(absent | active + incident_id | unreadable -> fail closed)"]
-    HRS[("operations.halt_recovery_sessions(incident_id, session_id, granted_by, granted_at)<br/>recorded by F8 X1 on role:primary start_args.halt_recovery=True manager_fork<br/>or child start of an existing halt_recovery_sessions(I) row")]
-    X21{"F8 X21 x21_halt_delivery_gate (Rule 7 while halted)<br/>at §7 step 3 pick & pass-one --halt-incident I claim<br/>1) holds(tx, R, 'role:primary') OR<br/>2) Room.halt_recovery_session(I, R, tx)?"}
-    PASS["Admitted -> oc-pass-recovery-<id>-<k><br/>(no ConditionPathExists=)<br/>pass-one --halt-incident I rechecks halt.lock + X21 in tx"]
-    HELD["Refused (halt_in_force) -> waits until halt.lock lifts<br/>ordinary pass-one exits 0 on halt.lock"]
+    subgraph START["Wired Production Start Boundaries (One Halt-Lock Reader · Zero Caller Preflight)"]
+        CMD["oc_tripwire.fork_commands &amp; compose_messages<br/>Claude-only Opus 5.6 max --fork-self --halt-recovery<br/>+ one-line note: non-Claude primary forks its own way with --halt-recovery"]
+        SEAT["oc_seat.py (build_parser · cmd_quick · start_manager_fork ·<br/>_start_self_fork · dispatch_two_tx · _start_engine_session · _run_opencode_self_fork)<br/>parses --halt-recovery, threads start_args.halt_recovery=True;<br/>OpenCode unconditionally sets preflight['halt_lock'] via read_halt_recovery_preflight()"]
+        HOST["host.py::Host.{__init__,launch,fork} &amp; antigravity.py::Runtime.{__init__,launch,dispatch}<br/>Host.dispatch &amp; Runtime.dispatch forbid IPC 'preflight'<br/>hosts read self.halt_lock_path via read_halt_recovery_preflight outside lock &amp; SQLite"]
+        LNCH["oc_launch.{_start_conductor_no_input,_seat_first_conductor,resume_program}<br/>&amp; oc_handoff.execute_handoff<br/>Claude/Neon: forward _ipc_caller_check(caller_id, env)<br/>OpenCode: pass preflight={'halt_lock': read_halt_recovery_preflight()} outside SQLite"]
+        SESS["engine/state/sessions.py (pre_effect_start &amp; start)<br/>requires ('F8','X1') whenever start_args.halt_recovery is true<br/>(fails closed required_piece_missing:F8)"]
+    end
 
-    HL -->|"F8 X1 start (oc_seat --override-context on fork_context_limit; --halt-recovery in trip notice)"| HRS
+    subgraph ENGINE["F8 X1 Admission &amp; X21 Delivery (scripts/engine/operations/fillers.py)"]
+        HL["/var/lib/oc-tripwire/halt.lock<br/>sole parser: read_halt_lock -&gt; read_halt_recovery_preflight<br/>(absent | active + incident_id | unreadable -&gt; fail closed)"]
+        HRS[("operations.halt_recovery_sessions(incident_id, session_id, granted_by, granted_at)<br/>F8 X1: role:primary manager_fork --halt-recovery OR<br/>attested child/Conductor/handoff start of an admitted row")]
+        X21{"F8 X21 x21_halt_delivery_gate (Rule 7 while halted)<br/>at Mail.step pick &amp; pass_one --halt-incident I claim<br/>1) holds(tx, R, 'role:primary') OR<br/>2) Room.halt_recovery_session(I, R, tx)?"}
+        PASS["Admitted -&gt; oc-pass-recovery-&lt;id&gt;-&lt;k&gt;<br/>pass_one --halt-incident I rechecks halt.lock + X21 in tx"]
+        HELD["Refused (halt_in_force) -&gt; waits until halt.lock lifts<br/>ordinary pass-one exits 0 on halt.lock"]
+    end
+
+    CMD --> SEAT
+    SEAT -- "Claude/Neon IPC: wire_start_args.halt_recovery + caller_check" --> HOST
+    SEAT -- "OpenCode: start_args.halt_recovery + halt_lock preflight" --> SESS
+    LNCH -- "Claude/Neon IPC: caller_check" --> HOST
+    LNCH -- "OpenCode: halt_lock preflight" --> SESS
+    HL -- "outside lock &amp; SQLite" --> HOST
+    HL -- "outside SQLite" --> SEAT
+    HL -- "outside SQLite" --> LNCH
+    HOST --> SESS
+    SESS -- "F8 X1 gate + record" --> HRS
     HL --> X21
     HRS --> X21
     X21 -- "Case 1 or Case 2 holds" --> PASS

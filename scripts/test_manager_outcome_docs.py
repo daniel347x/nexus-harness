@@ -90,7 +90,7 @@ def test_cli_help_explains_clean_manager_outcomes_without_changing_other_consume
     ], ["oc.sh seat fork-reads"]),
     ("docs/claude-headless-host.md", ["`install`, `disable`, `arm`, `release SESSION`"], []),
     ("docs/REFERENCE.md", [
-        "--exclusions EXCLUSIONS --authority-file A", "background_work.rows",
+        "--exclusions EXCLUSIONS --authority-file A", "`config/allocator-providers.json` `rows`",
         "The optional `--row` codebook code",
         'quick --ladder prose_writers --socket "[ap:‹report›]"',
         'launch "[ap:P]" --resume --model MODEL --variant LEVEL',

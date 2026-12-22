@@ -130,7 +130,7 @@ def test_start_seat_dispatches_through_u2_p5_with_declared_row(tmp_path):
     agents = tmp_path / "agents/memory"
     agents.mkdir(parents=True)
     (agents / "desk.md").write_text("You are the memory seat.\n")
-    calls, policy = [], []
+    calls = []
 
     def dispatch(**kwargs):
         calls.append(kwargs)
@@ -140,13 +140,11 @@ def test_start_seat_dispatches_through_u2_p5_with_declared_row(tmp_path):
         "desk", tmp_path / "run", "Read this batch.",
         model="provider/model", repo_root=tmp_path,
         resolve_backend=lambda target: "opencode",
-        check_policy=lambda **kwargs: policy.append(kwargs),
         dispatch=dispatch,
     )
     assert receipt == {"execution_id": "ses_desk", "session": "ses_desk",
                        "message_id": "msg_1", "key": "memory:desk:fixture",
                        "deduped": False, "engine": "opencode"}
-    assert policy == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.desk"}]
     sent = calls[0]
     assert sent["engine"] == "opencode" and sent["row"] == "MGR_TOOL.desk" and sent["role"] == "worker"
     assert sent["agent"] is None and sent["cwd"] == str(tmp_path / "run")
@@ -158,20 +156,17 @@ def test_start_seat_dispatches_through_u2_p5_with_declared_row(tmp_path):
 
 
 def test_start_seat_proxy_uses_declared_row_and_admits_neon(tmp_path):
-    """Proxy seats use the Desk row and launch on Neon through the declared policy."""
+    """Proxy seats use the Desk row and launch on OpenCode or Neon."""
     agents = tmp_path / "agents/memory"
     agents.mkdir(parents=True)
     (agents / "proxy.md").write_text("You are the proxy seat.\n", encoding="utf-8")
-    seen = []
     receipt = seats.start_seat(
         "proxy", tmp_path / "run", "First message.",
         model="openai/gpt-5", repo_root=tmp_path,
         resolve_backend=lambda target: "opencode",
-        check_policy=lambda **kwargs: seen.append(kwargs),
         dispatch=lambda **kwargs: {"session": "ses_proxy"},
     )
     assert receipt["session"] == "ses_proxy" and receipt["engine"] == "opencode"
-    assert seen == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.proxy"}]
     neon_launches = []
     neon_receipt = seats.start_seat(
         "proxy", tmp_path / "run", "First message.",
@@ -195,4 +190,4 @@ def test_start_seat_propagates_dispatch_failure(tmp_path):
                          model="provider/model", repo_root=tmp_path,
                          system_prompt="Seat prompt.",
                          resolve_backend=lambda target: "opencode",
-                         check_policy=lambda **kwargs: None, dispatch=fail)
+                         dispatch=fail)

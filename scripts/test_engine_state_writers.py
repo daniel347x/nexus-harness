@@ -3096,11 +3096,11 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
             assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_h1'").fetchone()["read_offset"] == 256
             assert tx.execute("SELECT reply_error FROM messages WHERE id = ?", (m1["id"],)).fetchone()["reply_error"] == "quota_exceeded"
 
-            # 6. D-576 Note 2: clear_run_scope_after_drain clears run_scope when unclosed, and refuses (False) if close_requested_at IS NOT NULL!
+            # 6. Clear the exact pre-spawn generation's run_scope after its predecessor drained.
             assert sessions.clear_run_scope_after_drain(tx, session="agy_h1", generation=2) is True
             assert tx.execute("SELECT run_scope FROM sessions WHERE id = 'agy_h1'").fetchone()["run_scope"] is None
 
-            # Now test closed-session guard on clear_run_scope_after_drain using agy_h2:
+            # A stopped mark still permits the same recorded post-drain clear on agy_h2.
             sessions.record_process(tx, session="agy_h2", generation=1, pid=5002, pid_start=901, spool="/tmp/h2-g1", run_scope="scope-h2")
             sessions.confirm_model(tx, session="agy_h2", generation=1, model="google/gemini-4-neon")
             sessions.next_generation(tx, session="agy_h2", expected_generation=1, boot_id="boot-A", binding_sha256=_sha256("h2b"), live_replacement=True)

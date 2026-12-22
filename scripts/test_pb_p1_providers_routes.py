@@ -35,7 +35,7 @@ REQUIRED_V1_KEYS = (
     "rules",
     "families",
     "models",
-    "background_work",
+    "rows",
     "family_display",
     "model_variants",
     "model_twins",
