@@ -3596,11 +3596,11 @@ class Room:
     #   id=engine-room@Room.session_by_label,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Resolve a label to its unique running row first, otherwise the newest stopped row carrying that label, otherwise not_found. A stopped target is resumable; the running-label index owns live uniqueness.,
+    #   comment=Resolve an exact label to its unique running row first, otherwise the stopped row newest by started_at then id, otherwise not_found. Stopped labels remain discoverable; the running-label index owns live uniqueness and resume is a separate act.,
     # ]
     @_query
     def session_by_label(self, label: str, *, tx: Any = None) -> dict[str, Any]:
-        """Exact lookup of an open session by its unique label via idx_sessions_open_label."""
+        """Resolve an exact label to its running row, otherwise the stopped row newest by started_at then id."""
         target = _non_empty_str(label, "label")
         rows = self._sql_read(
             f"SELECT * FROM sessions WHERE {RUNNING_PREDICATE} AND label = ?",
@@ -8437,11 +8437,11 @@ class Room:
     #   id=engine-room@Room.open_counted,
     #   slice_labels=opc-room-api,opc-claude-seats,
     #   kind=ast,
-    #   comment=List active counted sessions (held slots: unclosed and unparked) for an engine (default claude) over idx_sessions_open_engine_role using strictly config/seat_roles.toml concurrency_capped roles (matching fillers._counted_claude_roles).,
+    #   comment=List recorded running sessions for the selected engine (default claude) whose roles are declared concurrency_capped in config/seat_roles.toml, matching fillers._counted_claude_roles. Read through the running partial index idx_sessions_open_engine_role and return id-sorted non-secret core projections; an empty role set returns no rows.,
     # ]
     @_query
     def open_counted(self, engine: str = "claude", *, tx: Any = None) -> dict[str, Any]:
-        """Active sessions of counted roles (`config/seat_roles.toml` `concurrency_capped`)."""
+        """Recorded running sessions of the selected engine and declared concurrency_capped roles, sorted by id."""
         import seat_roles
 
         if engine not in _ENGINES:

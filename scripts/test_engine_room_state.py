@@ -1142,7 +1142,7 @@ def test_session_by_label_and_sessions_born_and_by_engine_session_id():
 
         room = Room.over(store)
 
-        # session_by_label: open only.
+        # session_by_label: running row first, with stopped-label discovery when no running row matches.
         lbl = room.session_by_label("my-label")
         assert lbl["ok"] is True and lbl["data"]["id"] == "s-l1"
         assert set(lbl["data"].keys()) == SESSIONS_47 and "binding_sha256" not in lbl["data"]
