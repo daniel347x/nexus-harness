@@ -1953,12 +1953,47 @@ test('Piece (b): attachReadAloud + readAloudSpecFor eligibility, identity, modif
   await p.api.openHandle('[ap:EMPTY1]','node');await flush();
   assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'hidden on blank markdown');
 
-  // 12. Clearing on pagehide detaches callback and hides 🔊
+  // 12. Explicit detach (attachReadAloud(null)) clears callback and hides 🔊
   p.setReply(()=>nodeReply());
   await p.api.openHandle('[ap:NODE04]','node');await flush();
   assert.equal(p.el('g-aloud').hidden,false);
-  p.event('pagehide');
-  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'detached on pagehide');
+  assert.equal(p.api.attachReadAloud(null),false,'explicit null detaches');
+  assert.equal(p.api.readAloudSpecFor(p.api.state.held),null,'detached after attachReadAloud(null)');
   assert.equal(p.el('g-aloud').hidden,true);
   assert.equal(p.el('g-menu-aloud').hidden,true);
+});
+
+test('Piece (b) repair: after pagehide and pageshow, 🔊 stays visible and still opens',async()=>{
+  const uuid='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const modified=1797920000;
+  const nodeReply=()=>({status:200,body:{
+    schemaVersion:1,markdown:'# Back-forward cache test\n\nStill readable after pageshow.',bytes:60,renderedAt:'2026-12-22T09:00:00Z',
+    view_resolution:{kind:'node',canonical_handle:uuid,title:'Back-forward cache test',render_scope:{kind:'node'}},
+    rows:[{uuid,name:'Back-forward cache test',modified}],
+  }});
+  const p=page({
+    narrow:false,embedded:true,boom:boomStub,
+    prep:el=>{el('g-boom').hidden=true;el('g-desk').hidden=true;el('g-menu').hidden=true;},
+  });
+  await flush();
+  const calls=[];
+  p.api.attachReadAloud(docSpec=>{calls.push(docSpec);return true;});
+  p.setReply(()=>nodeReply());
+  await p.api.openHandle('[ap:BFCACHE1]','node');await flush();
+  assert.equal(p.el('g-aloud').hidden,false,'#g-aloud visible before pagehide');
+  assert.equal(p.el('g-menu-aloud').hidden,false,'#g-menu-aloud visible before pagehide');
+
+  // Browser suspends page into bfcache (pagehide) and restores it (pageshow) without firing load again.
+  p.event('pagehide');
+  p.event('pageshow');
+  await flush();
+
+  const spec=p.api.readAloudSpecFor(p.api.state.held);
+  assert.ok(spec,'readAloudSpecFor still returns spec after pagehide + pageshow');
+  assert.equal(spec.identity,'wf:node:'+uuid);
+  assert.equal(p.el('g-aloud').hidden,false,'#g-aloud still visible after pagehide + pageshow');
+  assert.equal(p.el('g-menu-aloud').hidden,false,'#g-menu-aloud still visible after pagehide + pageshow');
+  p.el('g-aloud').click();
+  assert.equal(calls.length,1,'clicking #g-aloud still opens Read Aloud after pagehide + pageshow');
+  assert.equal(calls[0].identity,'wf:node:'+uuid);
 });

@@ -1649,7 +1649,7 @@ const glimpseView = (() => {
   //   id=opc-read-aloud@glimpseReadAloud,
   //   slice_labels=opc-pane,opc-view,opc-read-aloud,
   //   kind=span,
-  //   comment=View-to-host Read Aloud capability bridge (attachReadAloud, readAloudSpecFor): accepts a host-injected synchronous opener without looking up window.parent.opcReadAloud or loading a second player; admits only one rendered Anchor Point (resolution.kind === 'node', canonical_handle, non-empty markdown, !imageOnly, !selection.focus, !selection.estateOf, Boom and Desk hidden) with semantic identity 'wf:node:<uuid>' and exact numeric row.modified (or null), cleared on pagehide.,
+  //   comment=View-to-host Read Aloud capability bridge (attachReadAloud, readAloudSpecFor): accepts a host-injected synchronous opener without looking up window.parent.opcReadAloud or loading a second player; admits only one rendered Anchor Point (resolution.kind === 'node', canonical_handle, non-empty markdown, !imageOnly, !selection.focus, !selection.estateOf, Boom and Desk hidden) with semantic identity 'wf:node:<uuid>' and exact numeric row.modified (or null).,
   // ]
   function readAloudSpecFor(held = state.held) {
     if (typeof attachedOpenReadAloud !== 'function') return null;
@@ -1701,9 +1701,8 @@ const glimpseView = (() => {
     $('max').addEventListener('click', () => toggleMaximized());
     $('aloud')?.addEventListener('click', () => { openReadAloud(); });
     wireMenu();
-    // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots,
-    // and any host-injected Read Aloud callback is detached cleanly.
-    globalThis.addEventListener?.('pagehide', () => { attachedOpenReadAloud = null; pageDeparted = true; pendingRefresh?.stop(); showStatus(); void history.flushOuter(true); });
+    // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots.
+    globalThis.addEventListener?.('pagehide', () => { pageDeparted = true; pendingRefresh?.stop(); showStatus(); void history.flushOuter(true); });
     globalThis.addEventListener?.('pageshow', () => {
       pageDeparted = false;
       if (state.busy && !pendingRefresh) watchPendingRefresh(state.seq); else pendingRefresh?.visibility(true);
