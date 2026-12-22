@@ -767,10 +767,14 @@ def test_seal_client_reads_a_reply_above_the_sse_limit(tmp_path, monkeypatch):
     assert len(peer.requests) == 1 and len(peer.initializes) == 1
 
 
-def test_sdk_without_the_lift_stops_after_repeated_stream_ends(adapter, monkeypatch):
-    """The original trap: the SDK's own 1 MiB parser reports a lost reply on every attempt; the cap ends it."""
-    import oc_common
+def test_sdk_without_the_lift_preserves_pair_specific_final_error(adapter, monkeypatch, record_property):
+    """The floor SDK exhausts the existing stream-end recovery; the current SDK rejects once conclusively."""
+    from importlib.metadata import version
+    from mcp.shared.exceptions import MCPError
+    from packaging.version import Version
     import oc_view
+    sdk_version = version('mcp')
+    current_sdk = Version(sdk_version) >= Version('2.4.0')
     peer = Peer(sse=True)
     peer.reader = big_reader(600 * 1024)
     with serving(peer) as url:
@@ -784,10 +788,23 @@ def test_sdk_without_the_lift_stops_after_repeated_stream_ends(adapter, monkeypa
         async def run():
             async with wf:
                 await wf.call('node', 'read', {'node_handle': 'big'})
-        with pytest.raises(I.ReplyTooLarge) as error:
+        with pytest.raises(MCPError if current_sdk else I.ReplyTooLarge) as error:
             asyncio.run(asyncio.wait_for(run(), 60))
-    assert f'lost {I.STREAM_ENDED_LIMIT} times in a row' in str(error.value)
-    assert len(peer.requests) == I.STREAM_ENDED_LIMIT and len(peer.effects) == 1
+    if current_sdk:
+        assert I.as_dict(error.value.error) == {
+            'code': -32000,
+            'message': 'SSE stream failed: Server-sent event exceeded the 1048576 byte limit.',
+        }
+        assert not I.not_sent(error.value) and not I.transport_loss(error.value)
+        assert len(peer.requests) == len(peer.initializes) == 1
+    else:
+        assert f'lost {I.STREAM_ENDED_LIMIT} times in a row' in str(error.value)
+        assert len(peer.requests) == len(peer.initializes) == I.STREAM_ENDED_LIMIT
+    assert len(peer.effects) == 1
+    record_property('unlifted_parser', json.dumps({
+        'sdk_version': sdk_version, 'error_type': type(error.value).__name__,
+        'error': I.as_dict(error.value.error), 'requests': len(peer.requests), 'effects': len(peer.effects),
+    }))
 
 
 @pytest.mark.parametrize('capable_peer,family,verb', [(False, 'node', 'read'), (True, 'node', 'append_note')])

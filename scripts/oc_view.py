@@ -169,15 +169,15 @@ SSE_EVENT_LIMIT = 16 * 1024 * 1024
 #   id=oc-view@_lift_sse_limit,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Rebinds the SDK transport's EventSource (no venv edit): replies up to SSE_EVENT_LIMIT read, and one past it becomes a reply_too_large JSON-RPC error that call_with_recovery raises at once, instead of the SDK's lost reply that retried forever.,
+#   comment=Rebinds the SDK transport's EventSource with the maintained SSE_EVENT_LIMIT even when the SDK passes its explicit default; an oversized event becomes structured reply_too_large for immediate final handling without changing retry or envelope readers.,
 # ]
 def _lift_sse_limit() -> None:
     """Give the SDK's Streamable-HTTP reply parser SSE_EVENT_LIMIT and a definite over-limit error.
 
-    mcp.client.streamable_http parses each POST reply with httpx2.EventSource(response) at the 1 MiB default and
-    reports an event past it as "SSE stream ended without a response", a lost reply to call_with_recovery. Both SDK
-    adapters (FastMCP's and the lightweight one) use that module, so rebinding its EventSource covers both. An SDK
-    without this seam keeps its parser; call_with_recovery's stream-ended cap still stops the retries.
+    Both SDK adapters use mcp.client.streamable_http.EventSource for POST replies. The maintained application
+    limit remains authoritative when a newer SDK passes its explicit one MiB parser default. An oversized event
+    becomes the existing structured reply_too_large error, not a lost reply or a new recovery policy.
+    The existing behavior for an SDK without this EventSource seam is unchanged.
     """
     try:
         import importlib
@@ -190,7 +190,7 @@ def _lift_sse_limit() -> None:
 
     class EventSource(httpx2.EventSource):
         def __init__(self, response, max_event_size=None):
-            super().__init__(response, max_event_size=max_event_size or SSE_EVENT_LIMIT)
+            super().__init__(response, max_event_size=SSE_EVENT_LIMIT)
 
         async def __aiter__(self):
             # httpx2._sse raises SSEError in exactly two places: _check_content_type() before
