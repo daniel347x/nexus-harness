@@ -956,5 +956,200 @@ class WarmStopTests(unittest.TestCase):
         close.assert_called_once_with(42)
 
 
+class CheckoutLocalCheckContractTests(unittest.TestCase):
+    def test_verify_active_plugin_source_enforces_mode_and_deletes_require_unbound(self):
+        import inspect
+        params = inspect.signature(s.verify_active_plugin_source).parameters
+        self.assertIn('expected_mode', params)
+        self.assertNotIn('require_unbound', params)
+
+        plugin_dir = Path('/tmp/fixture/plugins').resolve()
+        base_rpc = {
+            'schema': 1,
+            'plugin_dir': str(plugin_dir),
+            'plugins': sorted(s.COMPANION_EXPECTED_PLUGIN_IDS),
+        }
+        with patch.object(s, 'fetch_plugin_source_rpc', return_value={**base_rpc, 'companion_source': None}):
+            with self.assertRaisesRegex(RuntimeError, 'missing companion_source object'):
+                s.verify_active_plugin_source(expected_plugin_dir=plugin_dir)
+
+        local_source = {'schema': 1, 'mode': 'checkout_local', 'commit': None, 'tree': None}
+        with patch.object(s, 'fetch_plugin_source_rpc', return_value={**base_rpc, 'companion_source': local_source}):
+            with self.assertRaisesRegex(RuntimeError, 'companion_source.mode mismatch'):
+                s.verify_active_plugin_source(expected_mode='published', expected_plugin_dir=plugin_dir)
+            got = s.verify_active_plugin_source(
+                expected_mode='checkout_local',
+                expected_commit=None,
+                expected_plugin_dir=plugin_dir,
+            )
+            self.assertEqual(got['companion_source']['mode'], 'checkout_local')
+
+        local_with_commit = {'schema': 1, 'mode': 'checkout_local', 'commit': 'a' * 40, 'tree': 'b' * 40}
+        with patch.object(s, 'fetch_plugin_source_rpc', return_value={**base_rpc, 'companion_source': local_with_commit}):
+            with self.assertRaisesRegex(RuntimeError, 'companion_source.commit mismatch'):
+                s.verify_active_plugin_source(
+                    expected_mode='checkout_local',
+                    expected_commit=None,
+                    expected_plugin_dir=plugin_dir,
+                )
+
+    def test_probe_candidate_config_stages_checkout_local_only_when_explicitly_enabled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo, installed = root / 'repo', root / 'installed'
+            for folder in (repo / 'plugins', repo / 'config', repo / 'scripts', installed / 'plugins'):
+                folder.mkdir(parents=True)
+            (repo / 'plugins/index.ts').write_text('export default {}\n', encoding='utf-8')
+            (repo / 'config/opencode.json').write_text('{}', encoding='utf-8')
+
+            # checkout_local=False on unbound repo must NOT stage candidate/ (keeps non---check direct calls fail-closed).
+            staged_false = root / 'probe-false'
+            seen_false = {}
+
+            def inspect_false(*args, **kwargs):
+                seen_false['cfg'] = json.loads((staged_false / 'config/opencode/opencode.json').read_text(encoding='utf-8'))
+                seen_false['has_candidate'] = (staged_false / 'candidate').exists()
+                return Mock(stdout='inert-port-busy')
+
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', installed), \
+                 patch.object(s.tempfile, 'mkdtemp', return_value=str(staged_false)), \
+                 patch.object(s, 'rendered_agent_bytes', return_value={}), \
+                 patch.object(s.prompt_composer, 'check_all_profiles', return_value=[]), \
+                 patch.object(s.subprocess, 'run', side_effect=inspect_false), \
+                 patch.object(s.subprocess, 'Popen') as popen:
+                self.assertIn('port', s.probe_candidate_config(checkout_local=False))
+                popen.assert_not_called()
+            self.assertFalse(seen_false['has_candidate'])
+            self.assertIn(str((repo / 'plugins').resolve()), seen_false['cfg']['plugins'])
+
+            # checkout_local=True on unbound repo stages candidate/ with copied plugins, symlinked config/scripts, and mode=checkout_local manifest.
+            staged_true = root / 'probe-true'
+            seen_true = {}
+
+            def inspect_true(*args, **kwargs):
+                cand = staged_true / 'candidate'
+                seen_true['cfg'] = json.loads((staged_true / 'config/opencode/opencode.json').read_text(encoding='utf-8'))
+                seen_true['manifest'] = json.loads((cand / '.published-source.json').read_text(encoding='utf-8'))
+                seen_true['plugins_is_real'] = (cand / 'plugins').is_dir() and not (cand / 'plugins').is_symlink()
+                seen_true['config_is_link'] = (cand / 'config').is_symlink()
+                seen_true['scripts_is_link'] = (cand / 'scripts').is_symlink()
+                return Mock(stdout='inert-port-busy')
+
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', installed), \
+                 patch.object(s.tempfile, 'mkdtemp', return_value=str(staged_true)), \
+                 patch.object(s, 'rendered_agent_bytes', return_value={}), \
+                 patch.object(s.prompt_composer, 'check_all_profiles', return_value=[]), \
+                 patch.object(s.subprocess, 'run', side_effect=inspect_true), \
+                 patch.object(s.subprocess, 'Popen') as popen:
+                self.assertIn('port', s.probe_candidate_config(checkout_local=True))
+                popen.assert_not_called()
+            self.assertTrue(seen_true['plugins_is_real'])
+            self.assertTrue(seen_true['config_is_link'])
+            self.assertTrue(seen_true['scripts_is_link'])
+            self.assertEqual(seen_true['manifest']['mode'], 'checkout_local')
+            self.assertIsNone(seen_true['manifest']['commit'])
+            self.assertIsNone(seen_true['manifest']['tree'])
+            self.assertIn(str((staged_true / 'candidate/plugins').resolve()), seen_true['cfg']['plugins'])
+            self.assertFalse((repo / '.published-source.json').exists())
+
+
+def _free_ephemeral_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return int(sock.getsockname()[1])
+
+
+def test_unmocked_checkout_local_restart_check_loads_real_opencode_plugins(tmp_path: Path) -> None:
+    """Real unmocked restart_oc_server.sh --check in an isolated dirty checkout loads plugins/source-context.ts and refuses broken candidate edits."""
+    import shutil
+
+    real_binary = Path.home() / '.opencode/bin/opencode'
+    if not real_binary.is_file():
+        pytest.skip(f'OpenCode binary missing at {real_binary}')
+
+    worktree_src = Path(__file__).resolve().parents[1]
+    wt = tmp_path / 'wt'
+    (wt / '.git').mkdir(parents=True)
+    shutil.copytree(worktree_src / 'plugins', wt / 'plugins')
+    shutil.copytree(worktree_src / 'config', wt / 'config')
+    (wt / 'agents').symlink_to((worktree_src / 'agents').resolve())
+    wt_scripts = wt / 'scripts'
+    wt_scripts.mkdir()
+    for entry in sorted((worktree_src / 'scripts').iterdir()):
+        if entry.name == '__pycache__' or entry.name.startswith('test_'):
+            continue
+        if entry.is_file() and entry.suffix in ('.py', '.sh'):
+            shutil.copy2(entry, wt_scripts / entry.name)
+        else:
+            (wt_scripts / entry.name).symlink_to(entry.resolve())
+
+    # Uncommitted dirty edit inside the isolated checkout (no .published-source.json anywhere in wt).
+    prose_plugin = wt / 'plugins/readable-prose.ts'
+    prose_plugin.write_text(
+        prose_plugin.read_text(encoding='utf-8') + '\n// dirty checkout-local candidate marker\n',
+        encoding='utf-8',
+    )
+
+    fake_home = tmp_path / 'home'
+    (fake_home / '.opencode/bin').mkdir(parents=True)
+    (fake_home / '.opencode/bin/opencode').symlink_to(real_binary)
+    (fake_home / '.config/opencode').mkdir(parents=True)
+
+    # Prepend a test-local systemctl stub on PATH (conftest's documented seam; keeps the conftest
+    # sudo/systemctl isolation shim behind it and never reaches real /usr/bin/systemctl).
+    fake_bin = tmp_path / 'fake-bin'
+    fake_bin.mkdir()
+    fake_systemctl = fake_bin / 'systemctl'
+    fake_systemctl.write_text(
+        '#!/bin/sh\n'
+        'if [ "$#" -ne 2 ] || [ "$1" != "--user" ] || [ "$2" != "show-environment" ]; then\n'
+        '  printf \'unexpected systemctl invocation in test_opencode_server: %s\\n\' "$*" >&2\n'
+        '  exit 126\n'
+        'fi\n'
+        'printf \'PATH=/usr/local/bin:/usr/bin:/bin\\nLANG=C.UTF-8\\n\'\n',
+        encoding='utf-8',
+    )
+    fake_systemctl.chmod(0o755)
+
+    run_env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'AGY_SCRIPTS')}
+    run_env['HOME'] = str(fake_home)
+    run_env['PATH'] = (
+        f"{fake_bin}{os.pathsep}{run_env['PATH']}"
+        if run_env.get('PATH')
+        else str(fake_bin)
+    )
+
+    port = _free_ephemeral_port()
+    proc = subprocess.run(
+        ['bash', str(wt_scripts / 'restart_oc_server.sh'), '--check', '--port', str(port), '--json'],
+        cwd=str(wt),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f'stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}'
+    assert 'Config check: the candidate config loads cleanly' in proc.stdout
+    json_lines = [line for line in proc.stdout.splitlines() if line.strip().startswith('{')]
+    assert json_lines and json.loads(json_lines[-1])['outcome'] == 'dry_run'
+    assert not (wt / '.published-source.json').exists()
+    assert list((fake_home / '.config/opencode').iterdir()) == []
+
+    # Negative check: breaking a dirty plugin file in wt must fail --check cleanly.
+    prose_plugin.write_text('export const broken_syntax = ;;;\n', encoding='utf-8')
+    bad_port = _free_ephemeral_port()
+    bad = subprocess.run(
+        ['bash', str(wt_scripts / 'restart_oc_server.sh'), '--check', '--port', str(bad_port)],
+        cwd=str(wt),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert bad.returncode == 1, f'expected failure on broken plugin; stdout:\n{bad.stdout}\nstderr:\n{bad.stderr}'
+    assert 'failed to load plugin' in (bad.stdout + bad.stderr)
+    assert not (wt / '.published-source.json').exists()
+
+
 if __name__ == '__main__':
     unittest.main()

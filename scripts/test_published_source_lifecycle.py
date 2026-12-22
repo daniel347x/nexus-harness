@@ -784,3 +784,81 @@ def test_status_reads_bound_commit_or_refuses(tmp_path):
     assert local_proc.returncode == 1
     assert "manifest_invalid" in local_proc.stderr
     assert "not published" in local_proc.stderr
+
+
+def test_write_checkout_local_manifest_null_pair_and_latest_published_root(tmp_path: Path) -> None:
+    """Published-source owner writes null-pair checkout_local manifests only outside .git, keeps published strict, and guards latest_published_root."""
+    # 1. Refuses any directory containing .git (both primary checkout .git dir and linked worktree .git file).
+    git_dir_root = tmp_path / "primary-checkout"
+    (git_dir_root / ".git").mkdir(parents=True)
+    with pytest.raises(published_source.SourceError) as dir_exc:
+        published_source.write_checkout_local_manifest(git_dir_root, checkout=git_dir_root)
+    assert dir_exc.value.code == "manifest_invalid"
+    assert not (git_dir_root / ".published-source.json").exists()
+
+    git_file_root = tmp_path / "linked-worktree"
+    git_file_root.mkdir(parents=True)
+    (git_file_root / ".git").write_text("gitdir: /tmp/fake-gitdir\n", encoding="utf-8")
+    with pytest.raises(published_source.SourceError) as file_exc:
+        published_source.write_checkout_local_manifest(git_file_root, checkout=git_dir_root)
+    assert file_exc.value.code == "manifest_invalid"
+    assert not (git_file_root / ".published-source.json").exists()
+
+    # 2. Writes schema-1 checkout_local manifest with paired null commit/tree into an isolated non-.git dir.
+    stage = tmp_path / "isolated-candidate"
+    written = published_source.write_checkout_local_manifest(stage, checkout=git_dir_root)
+    assert written == {
+        "schema": 1,
+        "repository": "opencode-companion",
+        "remote": "origin",
+        "branch": "main",
+        "commit": None,
+        "tree": None,
+        "root": str(stage.resolve()),
+        "checkout": str(git_dir_root.resolve()),
+        "mode": "checkout_local",
+    }
+    (stage / "plugins").mkdir(parents=True)
+    (stage / "plugins" / "source-context.ts").write_text("// stub\n", encoding="utf-8")
+    assert published_source.identity_from_file(stage / "plugins" / "source-context.ts") == written
+
+    # 3. source_entry.sh --read-mode prints checkout_local (exit 0) for null-pair checkout_local, and fails closed (exit 2) for published with null commit/tree.
+    stage_scripts = stage / "scripts"
+    stage_scripts.mkdir(parents=True)
+    shutil.copy2(PUBLISHED_SOURCE_PATH, stage_scripts / "published_source.py")
+    shutil.copy2(SOURCE_ENTRY_PATH, stage_scripts / "source_entry.sh")
+    mode_proc = subprocess.run(
+        ["/bin/bash", str(stage_scripts / "source_entry.sh"), "--read-mode"],
+        capture_output=True, text=True, check=False, timeout=20,
+    )
+    assert mode_proc.returncode == 0, mode_proc.stderr
+    assert mode_proc.stdout.strip() == "checkout_local"
+
+    # 4. published_source.py status still refuses the null-pair checkout_local manifest.
+    status_proc = _run_status(stage_scripts / "published_source.py", "--json", cwd=tmp_path)
+    assert status_proc.returncode == 1
+    assert "manifest_invalid" in status_proc.stderr
+
+    # 5. latest_published_root ignores mode="checkout_local" and falls through to the local checkout root walk (never deriving a runtime store root).
+    (stage_scripts / "oc.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    assert published_source.latest_published_root(stage_scripts / "published_source.py") == stage.resolve()
+
+    # 6. Validation keeps mode="published" strict (40-hex required) and rejects mixed null/hash on checkout_local.
+    pub_null = {**written, "mode": "published"}
+    assert published_source._validate_manifest_dict(pub_null, stage) is None
+    assert published_source._validate_manifest_dict({**written, "commit": "a" * 40, "tree": None}, stage) is None
+    assert published_source._validate_manifest_dict({**written, "commit": None, "tree": "b" * 40}, stage) is None
+
+    bad_pub = tmp_path / "bad-published-null"
+    bad_pub_scripts = bad_pub / "scripts"
+    bad_pub_scripts.mkdir(parents=True)
+    shutil.copy2(PUBLISHED_SOURCE_PATH, bad_pub_scripts / "published_source.py")
+    shutil.copy2(SOURCE_ENTRY_PATH, bad_pub_scripts / "source_entry.sh")
+    (bad_pub / ".published-source.json").write_text(
+        json.dumps({**pub_null, "root": str(bad_pub.resolve())}), encoding="utf-8",
+    )
+    bad_mode_proc = subprocess.run(
+        ["/bin/bash", str(bad_pub_scripts / "source_entry.sh"), "--read-mode"],
+        capture_output=True, text=True, check=False, timeout=20,
+    )
+    assert bad_mode_proc.returncode == 2

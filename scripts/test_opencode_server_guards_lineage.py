@@ -110,6 +110,57 @@ console.log("source-context-ok")
     assert "source-context-ok" in proc.stdout
 
 
+def test_source_context_checkout_local_null_pair_and_strict_published(tmp_path: Path) -> None:
+    """source-context.ts accepts paired null commit/tree strictly in checkout_local mode while keeping published 40-hex strict."""
+    # 1. mode="checkout_local" with commit=null, tree=null loads cleanly.
+    local_view = _stage_bound_view(tmp_path / "local-null", write_manifest=False)
+    base_manifest = {
+        "schema": 1,
+        "repository": "opencode-companion",
+        "remote": "origin",
+        "branch": "main",
+        "commit": None,
+        "tree": None,
+        "root": str(local_view.resolve()),
+        "checkout": str(WORKTREE_REPO.resolve()),
+        "mode": "checkout_local",
+    }
+    (local_view / ".published-source.json").write_text(json.dumps(base_manifest), encoding="utf-8")
+    check = f"""
+import assert from "node:assert/strict"
+const mod = await import({json.dumps(str(local_view / "plugins" / "source-context.ts"))})
+const ident = mod.sourceIdentity()
+assert.equal(ident.mode, "checkout_local")
+assert.equal(ident.commit, null)
+assert.equal(ident.tree, null)
+assert.equal(mod.sourceRoot(), {json.dumps(str(local_view.resolve()))})
+console.log("checkout-local-null-ok")
+"""
+    proc = _run_node(check)
+    assert proc.returncode == 0, proc.stderr
+    assert "checkout-local-null-ok" in proc.stdout
+
+    # 2. mode="published" with commit=null, tree=null still fails closed at module load.
+    pub_null_view = _stage_bound_view(tmp_path / "pub-null", write_manifest=False)
+    (pub_null_view / ".published-source.json").write_text(
+        json.dumps({**base_manifest, "root": str(pub_null_view.resolve()), "mode": "published"}),
+        encoding="utf-8",
+    )
+    proc = _run_node(f"await import({json.dumps(str(pub_null_view / 'plugins' / 'source-context.ts'))})")
+    assert proc.returncode != 0
+    assert "commit must be a 40-hex SHA" in proc.stderr
+
+    # 3. mode="checkout_local" with mixed null/hash still fails closed at module load.
+    mixed_view = _stage_bound_view(tmp_path / "mixed-null", write_manifest=False)
+    (mixed_view / ".published-source.json").write_text(
+        json.dumps({**base_manifest, "root": str(mixed_view.resolve()), "tree": "b" * 40}),
+        encoding="utf-8",
+    )
+    proc = _run_node(f"await import({json.dumps(str(mixed_view / 'plugins' / 'source-context.ts'))})")
+    assert proc.returncode != 0
+    assert "source-context:" in proc.stderr
+
+
 def test_anthropic_cache_role_agent_only_no_metadata(tmp_path: Path) -> None:
     """anthropic-cache-role.ts stamps x-oc-agent solely from event.agent, with zero session.metadata or cache."""
     # Strip lifetime_class_header from proxy_wire_contract.json (matching Group 2's parallel removal).
