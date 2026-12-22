@@ -1055,32 +1055,6 @@ class Desk:
                 if not eff_run_id:
                     raise StateRefused("invalid_argument", "run_id must be non-empty")
 
-        import background_seat_policy
-        from background_seat_policy import BackgroundSeatError, Classification
-
-        parent_res = room.session(caller_id, live=False)
-        if parent_res.get("ok"):
-            parent_data = parent_res.get("data") or {}
-            parent_seat = parent_data.get("seat")
-            parent_row = parent_data.get("row")
-        elif parent_res.get("code") == "not_found":
-            parent_seat = None
-            parent_row = None
-        else:
-            raise StateRefused(
-                str(parent_res.get("code") or "room_error"),
-                str(parent_res.get("message") or f"Room.session({caller_id}) failed"),
-            )
-        try:
-            background_seat_policy.check_launch(
-                backend=engine,
-                own=Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
-                parent_seat=parent_seat,
-                parent_row=parent_row,
-            )
-        except BackgroundSeatError as err:
-            raise StateRefused(err.code, str(err)) from None
-
         import oc_backend
         import oc_seat
 

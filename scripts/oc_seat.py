@@ -32,7 +32,6 @@ if str(HERE) not in sys.path:
 
 import agent_catalog  # noqa: E402
 import allocator_providers  # noqa: E402
-import background_seat_policy  # noqa: E402
 import gpt62_launch_guard  # noqa: E402
 import model_catalog  # noqa: E402
 import oc_backend  # noqa: E402
@@ -471,12 +470,14 @@ def _normalize_standing_role_cli(raw: str | None) -> str | None:
     return text if text.startswith("role:") else f"role:{text}"
 
 
-def _check_neon_allowed(**kwargs: Any) -> bool:
-    """Evaluate background_seat_policy.neon_allowed, mapping BackgroundSeatError to SeatError."""
+def _validate_cli_row(row: str | None, *, path: str | Path | None = None) -> None:
+    """Validate an optional CLI --row against config/allocator-providers.json rows."""
+    if row is None:
+        return
     try:
-        return background_seat_policy.neon_allowed(**kwargs)
-    except background_seat_policy.BackgroundSeatError as exc:
-        raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
+        allocator_providers.validate_row(row, path=path, where="row")
+    except (ValueError, allocator_providers.ProviderDataError) as exc:
+        raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code="invalid_argument") from exc
 
 
 # @beacon[
@@ -1383,7 +1384,6 @@ def _choose_seat_with_effects(
     agent: str | None,
     model: str | None,
     variant: str | None,
-    neon_allowed: bool,
     concurrent_neon_allowed: bool = True,
     prefer_quick: bool = False,
     refused: Sequence[Any] = (),
@@ -1403,7 +1403,6 @@ def _choose_seat_with_effects(
             agent,
             model,
             variant,
-            neon_allowed,
             refused=refused,
             ladder=ladder,
             exclusions=exclusions,
@@ -1453,7 +1452,6 @@ def _walk_choose_seat_and_start(
     agent: str | None,
     model: str | None,
     variant: str | None,
-    neon_allowed: bool,
     concurrent_neon_allowed: bool = True,
     prefer_quick: bool = False,
     ladder: str | None = None,
@@ -1500,7 +1498,6 @@ def _walk_choose_seat_and_start(
                 agent=agent,
                 model=model,
                 variant=variant,
-                neon_allowed=neon_allowed,
                 concurrent_neon_allowed=concurrent_neon_allowed,
                 prefer_quick=prefer_quick,
                 refused=refused,
@@ -4391,9 +4388,7 @@ def cmd_create(
     try:
         eff_catalog = load_provider_catalog() if catalog is None else catalog
         create_row = getattr(a, "row", None) or "PREPASS.base"
-        neon_allowed = _check_neon_allowed(
-            own=background_seat_policy.Classification(row=create_row, launcher="oc_seat.create"),
-        )
+        _validate_cli_row(create_row, path=provider_data_path)
         manifest = manifest_text if manifest_text is not None else _read_manifest_block(a.manifest_ap)
         body = f"Seat base ({a.role}) for {a.program}\n\n{manifest}"
         m1_key = f"create:{a.program}:{a.manifest_ap}:{uuid.uuid4().hex[:8]}"
@@ -4450,7 +4445,6 @@ def cmd_create(
             agent=a.agent,
             model=a.model,
             variant=a.variant,
-            neon_allowed=neon_allowed,
             catalog=eff_catalog,
             after_refusal=getattr(a, "after_refusal", None),
             env=env,
@@ -4545,6 +4539,7 @@ def cmd_fork(
     receipt: dict[str, Any] | None = None,
 ) -> int:
     """Fork a base session (`--base S`) or self-fork a Conductor (`--self`)."""
+    _validate_cli_row(getattr(a, "row", None))
     if getattr(a, "fork_self", False):
         return cmd_fork_self(
             a,
@@ -4715,12 +4710,7 @@ def cmd_dispatch(
     try:
         eff_catalog = load_provider_catalog() if catalog is None else catalog
         role = "seat" if getattr(a, "lead", False) else "worker"
-        neon_allowed = _check_neon_allowed(
-            own=background_seat_policy.Classification(
-                row=getattr(a, "row", None),
-                launcher="oc_seat.dispatch",
-            ),
-        )
+        _validate_cli_row(getattr(a, "row", None), path=provider_data_path)
         body = f"Dispatch ({role}) for program {a.program} · socket {a.socket}"
         m1_key = getattr(a, "key", None) or f"dispatch:{a.program}:{a.socket}"
 
@@ -4778,7 +4768,6 @@ def cmd_dispatch(
             agent=a.agent,
             model=getattr(a, "model", None),
             variant=getattr(a, "variant", None),
-            neon_allowed=neon_allowed,
             ladder=getattr(a, "ladder", None),
             catalog=eff_catalog,
             after_refusal=getattr(a, "after_refusal", None),
@@ -4885,6 +4874,7 @@ def cmd_quick(
         eff_close_on_done = 0 if (norm_standing is not None or getattr(a, "keep_open", False)) else 1
 
         program = getattr(a, "program", None)
+        _validate_cli_row(getattr(a, "row", None), path=provider_data_path)
         parent_row = _require_room_session(target_room, parent_seat, live=False) if parent_seat else None
         if program is None and parent_row is not None:
             program = parent_row.get("program")
@@ -4958,15 +4948,6 @@ def cmd_quick(
             print(f"{res['session']} M-{res['message_id']}")
             return 0
 
-        neon_allowed = _check_neon_allowed(
-            own=background_seat_policy.Classification(
-                standing_role=norm_standing,
-                row=getattr(a, "row", None),
-                launcher="oc_seat.quick",
-            ),
-            parent_seat=parent_row.get("seat") if parent_row else None,
-            parent_row=parent_row.get("row") if parent_row else None,
-        )
         maps_note = ""
         if getattr(a, "map", None) and not getattr(a, "no_map", False):
             maps_note = " · maps: " + ", ".join(a.map)
@@ -5033,7 +5014,6 @@ def cmd_quick(
             agent=getattr(a, "agent", None),
             model=getattr(a, "model", None),
             variant=getattr(a, "variant", None),
-            neon_allowed=neon_allowed,
             prefer_quick=True,
             ladder=getattr(a, "ladder", None),
             exclusions=freestanding_exclusions,
@@ -6297,18 +6277,16 @@ def cmd_report(a: argparse.Namespace, *, store: Store | None = None, env: Mappin
 #   id=oc-seat@cmd_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only codebook row listing (oc.sh seat rows [--json]): prints sorted declared codes and foreground/background flags strictly from config/allocator-providers.json background_work.rows via allocator_providers.declared_rows().,
+#   comment=Read-only codebook row listing (oc.sh seat rows [--json]): prints sorted declared codes strictly from config/allocator-providers.json rows via allocator_providers.declared_rows().,
 # ]
 def cmd_rows(a: argparse.Namespace) -> int:
-    """List every declared codebook row from `config/allocator-providers.json` `background_work.rows`."""
-    rows = allocator_providers.declared_rows()
-    ordered = {code: bool(rows[code]) for code in sorted(rows)}
+    """List every declared codebook row from `config/allocator-providers.json` `rows`."""
+    rows = sorted(allocator_providers.declared_rows())
     if getattr(a, "json", False):
-        print(json.dumps({"ok": True, "rows": ordered}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "rows": rows}, ensure_ascii=False))
         return 0
-    for code, is_bg in ordered.items():
-        kind = "background" if is_bg else "foreground"
-        print(f"{code}\t{kind}")
+    for code in rows:
+        print(code)
     return 0
 
 

@@ -9,7 +9,7 @@ Reads only declared inputs from the admitted build and the one engine store thro
 - exact model-to-family entries and provider routes from `config/allocator-providers.json`;
 - registered agent models strictly from `agent_catalog` (`config/agents.toml`) and RB-3 `native_quick_worker`
   (zero `.md` frontmatter fallbacks);
-- static RB-3 engine routing via `oc_backend.backend_for(..., announce=False)` for `neon_allowed`.
+- static RB-3 engine routing via `oc_backend.backend_for(..., announce=False)` for `concurrent_neon_allowed`.
 
 No bands, no posture switch, no environment overrides, no swallowed failures.
 Declared OpenRouter routes retain their pool identity for downstream launch admission.
@@ -623,7 +623,6 @@ def _evaluate_candidate_rules(
     *,
     exclusions: Sequence[str],
     closed_pools: frozenset[str],
-    neon_allowed: bool,
     concurrent_neon_allowed: bool = True,
     refused_entries: Sequence[Mapping[str, Any]],
     catalog: Mapping[str, Any],
@@ -649,13 +648,6 @@ def _evaluate_candidate_rules(
     bare_model = cand.get("model")
     if not bare_model:
         return {**base, "reason": "unknown_model", "detail": f"agent {cand.get('agent')!r} has no declared model"}
-
-    if not neon_allowed and _is_neon_backend(bare_model, cand.get("agent")):
-        return {
-            **base,
-            "reason": "neon_forbidden_for_background",
-            "detail": f"model {bare_model!r} routes to antigravity while neon_allowed is false",
-        }
 
     if not concurrent_neon_allowed and _is_neon_backend(bare_model, cand.get("agent")):
         return {
@@ -1046,7 +1038,6 @@ def _evaluate_pooled_group(
     *,
     exclusions: Sequence[str],
     closed_pools: frozenset[str],
-    neon_allowed: bool,
     concurrent_neon_allowed: bool = True,
     refused_entries: Sequence[Mapping[str, Any]],
     catalog: Mapping[str, Any],
@@ -1063,7 +1054,6 @@ def _evaluate_pooled_group(
             cand,
             exclusions=exclusions,
             closed_pools=closed_pools,
-            neon_allowed=neon_allowed,
             concurrent_neon_allowed=concurrent_neon_allowed,
             refused_entries=refused_entries,
             catalog=catalog,
@@ -1137,7 +1127,7 @@ def _evaluate_pooled_group(
 #   id=oc-seat-posture@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
 #   kind=ast,
-#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14, AOSNVP R3): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role; optional prefer_quick=True resolves bare ladder rungs to registered quick-* twins before bare fallback); evaluates R5 consecutive same declared (family, pool_model) same-effort DeepSeek pooled groups (strict models.<id>.pool_model, zero suffix-splitting heuristic) by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for; neon_forbidden_for_background takes precedence), concurrent-Neon opt-in (separate concurrent_neon_allowed -> concurrent_neon_worker_requires_opt_in across all candidate and explicit-model paths), and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14, AOSNVP R3): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role; optional prefer_quick=True resolves bare ladder rungs to registered quick-* twins before bare fallback); evaluates R5 consecutive same declared (family, pool_model) same-effort DeepSeek pooled groups (strict models.<id>.pool_model, zero suffix-splitting heuristic) by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, concurrent-Neon opt-in (concurrent_neon_allowed -> concurrent_neon_worker_requires_opt_in across all candidate and explicit-model paths), and refused rungs, refuses explicit excluded/closed/unopted-concurrent-Neon models without swapping, and never uses bands or posture switches.,
 # ]
 def choose_seat(
     role: str | None,
@@ -1145,7 +1135,6 @@ def choose_seat(
     agent: str | None,
     model: str | None,
     variant: str | None,
-    neon_allowed: bool,
     refused: Sequence[Any] = (),
     *,
     ladder: str | None = None,
@@ -1237,11 +1226,6 @@ def choose_seat(
         # Explicit --model: never swapped; admitted as asked or refused loudly by name.
         if model is not None:
             bare_model, eff_variant = _parse_model_spec(model, variant)
-            if not neon_allowed and _is_neon_backend(bare_model):
-                raise SeatChoiceError(
-                    f"neon_forbidden_for_background: explicit model {bare_model!r} routes to antigravity",
-                    code="neon_forbidden_for_background",
-                )
             if not concurrent_neon_allowed and _is_neon_backend(bare_model):
                 raise SeatChoiceError(
                     f"concurrent_neon_worker_requires_opt_in: explicit model {bare_model!r} routes to antigravity; "
@@ -1309,7 +1293,6 @@ def choose_seat(
                     req_cand,
                     exclusions=eff_exclusions,
                     closed_pools=closed_pools,
-                    neon_allowed=neon_allowed,
                     concurrent_neon_allowed=concurrent_neon_allowed,
                     refused_entries=refused_entries,
                     catalog=eff_catalog,
@@ -1370,7 +1353,6 @@ def choose_seat(
                     candidates,
                     exclusions=eff_exclusions,
                     closed_pools=closed_pools,
-                    neon_allowed=neon_allowed,
                     concurrent_neon_allowed=concurrent_neon_allowed,
                     refused_entries=refused_entries,
                     catalog=eff_catalog,
@@ -1396,7 +1378,6 @@ def choose_seat(
                 cand,
                 exclusions=eff_exclusions,
                 closed_pools=closed_pools,
-                neon_allowed=neon_allowed,
                 concurrent_neon_allowed=concurrent_neon_allowed,
                 refused_entries=refused_entries,
                 catalog=eff_catalog,
@@ -1463,7 +1444,6 @@ def choose_seat(
                     req_cand,
                     exclusions=eff_exclusions,
                     closed_pools=closed_pools,
-                    neon_allowed=neon_allowed,
                     concurrent_neon_allowed=concurrent_neon_allowed,
                     refused_entries=refused_entries,
                     catalog=eff_catalog,
@@ -1512,7 +1492,6 @@ def standing_seat(
     role: str,
     *,
     program: str | None = None,
-    neon_allowed: bool = False,
     refused: Sequence[Any] = (),
     room: Any = None,
     catalog: Mapping[str, Any] | None = None,
@@ -1524,7 +1503,6 @@ def standing_seat(
         None,
         None,
         None,
-        neon_allowed,
         refused=refused,
         room=room,
         catalog=catalog,
@@ -1540,7 +1518,7 @@ def standing_seat(
 #   id=oc-seat-posture@step_down,
 #   slice_labels=opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=Walk a named ladder's declared rungs in order skipping closed pools and Neon when forbid_neon is set (static RB-3 backend_for), with zero band ranking, zero retired tier branch, and zero error swallows.,
+#   comment=Walk a named ladder's declared rungs in order skipping closed pools, with zero band ranking, zero retired tier branch, and zero error swallows.,
 # ]
 def step_down(
     agent: str,
@@ -1550,7 +1528,6 @@ def step_down(
     *,
     model: str | None = None,
     ladder_name: str = HELPERS,
-    forbid_neon: bool = False,
 ) -> Rung | None:
     """Walk one named ladder's declared rungs in order (no bands, no swallow)."""
     eff_families = call_families() if families is None else families
@@ -1577,10 +1554,6 @@ def step_down(
         qname = quick(seat)
         if not found:
             passed.append(f"{seat} (no declared agent)")
-            continue
-        bare, _ = _parse_model_spec(found)
-        if forbid_neon and _is_neon_backend(bare, qname):
-            passed.append(f"{seat} (neon_forbidden_for_background)")
             continue
         if not fam:
             passed.append(f"{seat} (pool unknown)")

@@ -715,7 +715,6 @@ def launch_finder(launch, *, socket, title, log_path, producer_key, exclusions=(
         socket=socket,
         title=title,
         log_path=log_path,
-        launcher="oc_view.find",
         default_row="MGR_TOOL.finder",
         exclusions=exclusions,
         producer_key=producer_key,

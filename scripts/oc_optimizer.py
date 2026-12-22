@@ -989,27 +989,16 @@ def write_socket(parent: str, name: str, content: str, tags: tuple[str, ...] = (
     return asyncio.run(_capture(parent, name, content, tags))
 
 
-def _precheck_neon_policy(
-    active_room: Any,
-    *,
-    row: str,
-    launcher: str,
-) -> tuple[bool, list[dict[str, str]]]:
-    """Read sole background_seat_policy.neon_allowed and conditionally check sole engine.neon_gate.require_open."""
-    import background_seat_policy
+def _precheck_neon_gate(active_room: Any) -> list[dict[str, str]]:
+    """Check sole engine.neon_gate.require_open before socket capture; return refused entry when closed."""
     from engine import neon_gate as engine_neon_gate
     from engine.state import StateRefused
 
-    allowed = background_seat_policy.neon_allowed(
-        own=background_seat_policy.Classification(row=row, launcher=launcher),
-    )
-    if not allowed:
-        return False, []
     try:
         engine_neon_gate.require_open(active_room)
     except StateRefused as exc:
-        return True, [{"pool": "neon", "reason": exc.code, "detail": exc.message}]
-    return True, []
+        return [{"pool": "neon", "reason": exc.code, "detail": exc.message}]
+    return []
 
 
 # @beacon[
@@ -1321,18 +1310,9 @@ def cmd_start(
             print(f"❌ {program}'s allocator authority could not be read ({exc}); nothing started")
             return 1
 
-        from background_seat_policy import BackgroundSeatError
         from oc_seat_posture import SeatChoiceError, choose_seat as posture_choose_seat
 
-        try:
-            neon_allowed, pre_refused = _precheck_neon_policy(
-                active_room,
-                row=row_name,
-                launcher="oc_optimizer",
-            )
-        except BackgroundSeatError as exc:
-            print(f"❌ {exc.code}: {exc}")
-            return 2
+        pre_refused = _precheck_neon_gate(active_room)
 
         explicit = (agent if agent.startswith("quick-") else f"quick-{agent}") if agent else None
         seat: dict[str, Any] | None = None
@@ -1345,7 +1325,6 @@ def cmd_start(
                 explicit,
                 None,
                 None,
-                neon_allowed,
                 refused=pre_refused,
                 room=active_room,
                 catalog=catalog,
@@ -2138,17 +2117,9 @@ def _once_over_seat(
     room: Any,
     catalog: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str], str | None]:
-    from background_seat_policy import BackgroundSeatError
     from oc_seat_posture import SeatChoiceError, choose_seat as posture_choose_seat
 
-    try:
-        neon_allowed, pre_refused = _precheck_neon_policy(
-            room,
-            row=ROW,
-            launcher="oc_optimizer.fleet",
-        )
-    except BackgroundSeatError as exc:
-        return None, [], f"{exc.code}: {exc}"
+    pre_refused = _precheck_neon_gate(room)
 
     try:
         choice = posture_choose_seat(
@@ -2157,7 +2128,6 @@ def _once_over_seat(
             None,
             None,
             None,
-            neon_allowed,
             refused=pre_refused,
             room=room,
             catalog=catalog,

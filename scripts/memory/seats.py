@@ -1,4 +1,4 @@
-"""Memory seat launches strictly through U2-P5 (oc_seat.dispatch_two_tx) and background_seat_policy."""
+"""Memory seat launches strictly through U2-P5 (oc_seat.dispatch_two_tx)."""
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
@@ -20,7 +20,7 @@ KIND_ROWS: dict[str, str] = {
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Starts registered memory seats strictly through U2-P5 (oc_seat.dispatch_two_tx) with RB-3 oc_backend.backend_for, explicit declared --row (MGR_TOOL.desk for desk and proxy; MGR_TOOL.desk_report for desk_report; MGR_TOOL for claim-writer and engine-daily), and background_seat_policy.check_launch(backend=..., own=Classification(row=..., launcher=f'memory.{kind}')), enforcing the declared background policy with zero direct host calls or first-input files.,
+#   comment=Starts registered memory seats strictly through U2-P5 (oc_seat.dispatch_two_tx) with RB-3 oc_backend.backend_for and explicit declared --row (MGR_TOOL.desk for desk and proxy; MGR_TOOL.desk_report for desk_report; MGR_TOOL for claim-writer and engine-daily; MGR_TOOL.finder for finder), with zero direct host calls or first-input files.,
 # ]
 def start_seat(
     kind: str,
@@ -44,14 +44,11 @@ def start_seat(
     host: Any = None,
     env: Mapping[str, Any] | None = None,
     dispatch: Callable[..., dict[str, Any]] | None = None,
-    check_policy: Callable[..., None] | None = None,
     resolve_backend: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Start one memory seat synchronously through U2-P5 and return its execution receipt.
 
-    All settings are explicit arguments; this module never loads memory.config. The declared
-    background_seat_policy admits Desk seats on Neon while keeping claim-writer, engine-daily,
-    and finder refused.
+    All settings are explicit arguments; this module never loads memory.config.
     """
     from oc_backend import SeatError, backend_for
 
@@ -63,17 +60,6 @@ def start_seat(
     resolved_row = row or KIND_ROWS.get(kind)
     if not resolved_row:
         raise SeatError(f"❌ unknown memory seat kind {kind!r}: supply explicit row")
-    launcher = f"memory.{kind}"
-
-    try:
-        if check_policy is not None:
-            check_policy(backend=backend, row=resolved_row, launcher=launcher)
-        else:
-            from background_seat_policy import Classification, check_launch
-
-            check_launch(backend=backend, own=Classification(row=resolved_row, launcher=launcher))
-    except ValueError as error:
-        raise SeatError(f"❌ {error}") from None
 
     if system_prompt is not None:
         system = system_prompt

@@ -2,7 +2,7 @@
 
 The payload proxy, seat allocator, usage readers and usage database read every provider-policy value from this one
 file — maker families, the exact ``models`` catalog (maker family + declared integer ``window`` + optional ``pool_model``), declared
-``background_work`` tables, display names, model variants and twins, Claude subscription plan tokens, company-facing
+codebook ``rows``, display names, model variants and twins, Claude subscription plan tokens, company-facing
 rules, peak-billing clocks and the unified provider refusal table
 (codes first, headers first, provider words only where a provider gives no code). None of those values is a constant in
 a script: change policy by changing the file, and every reader follows on its next run.
@@ -11,7 +11,7 @@ Version 2 adds the provider and billing catalog beside that policy: ``subscripti
 family: display names, its primary window, peak bump, DeepSeek pool and rate meter), ``providers`` (one row per built-in
 meter: the OpenCode call provider it reads, its subscription family, account mode,
 transport route, source label, allowed provider data, switch reason, credential kind, settings keys and static
-capabilities), ``models`` (exact ``<provider>/<model>`` to maker-family, declared ``window``, and optional ``pool_model`` catalog), ``background_work`` (exact declared standing_roles, rows and launchers tables), and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
+capabilities), ``models`` (exact ``<provider>/<model>`` to maker-family, declared ``window``, and optional ``pool_model`` catalog), ``rows`` (declared codebook row codes), and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
 ``refusals.route_providers`` is retired and this module delegates it to :mod:`transport_routes`.
 
 This module uses only the Python standard library so both ``proxy/oc_payload_proxy.py`` and ``scripts/`` import it
@@ -19,7 +19,7 @@ directly without extra dependencies.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from functools import lru_cache
 import copy
@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 DATA_PATH = Path(__file__).resolve().parent.parent / "config" / "allocator-providers.json"
 SCHEMA = "allocator-providers/2"
 _REQUIRED = (
-    "schema", "rules", "families", "models", "background_work", "family_display", "model_variants",
+    "schema", "rules", "families", "models", "rows", "family_display", "model_variants",
     "model_twins", "claude_subscription", "peak_clocks", "go_peak_models", "refusals",
 )
 _REQUIRED_V2 = ("subscription_families", "providers", "account_display_order")
@@ -142,25 +142,16 @@ def _validate(data, source: Path) -> None:
             if not isinstance(pm, str) or not pm or pm != pm.strip():
                 fail(f"{where}.pool_model", f"must be a non-empty trimmed string, not {pm!r}")
 
-    bw = data["background_work"]
-    if not isinstance(bw, dict) or set(bw.keys()) != {"standing_roles", "rows", "launchers"}:
-        fail("background_work", "must be an object with exact keys standing_roles, rows and launchers")
-    for section in ("standing_roles", "rows", "launchers"):
-        table = bw[section]
-        if not isinstance(table, dict) or not table:
-            fail(f"background_work.{section}", "must be a non-empty object of identifier to true/false")
-        for key, flag in table.items():
-            if not isinstance(key, str) or not key or key != key.strip():
-                fail(f"background_work.{section}.{key}", "identifier must be a non-empty trimmed string")
-            if type(flag) is not bool:
-                fail(f"background_work.{section}.{key}", "must be true or false")
-    required_standing = {"role:primary", "role:inbox", "role:desk", "role:allocator"}
-    standing_keys = set(bw["standing_roles"])
-    if not all(k.startswith("role:") for k in standing_keys):
-        fail("background_work.standing_roles", "every standing_role key must start with 'role:'")
-    if not required_standing.issubset(standing_keys):
-        missing = sorted(required_standing - standing_keys)
-        fail("background_work.standing_roles", f"missing required standing roles: {missing!r}")
+    rows = data["rows"]
+    if not isinstance(rows, list) or not rows:
+        fail("rows", "must be a non-empty list of codebook row codes")
+    seen_rows: set[str] = set()
+    for idx, code in enumerate(rows):
+        if not isinstance(code, str) or not code or code != code.strip():
+            fail(f"rows[{idx}]", "must be a non-empty trimmed string")
+        if code in seen_rows:
+            fail(f"rows[{idx}]", f"{code!r} appears twice")
+        seen_rows.add(code)
 
     family_display = data["family_display"]
     if not isinstance(family_display, dict) or not family_display:
@@ -390,7 +381,7 @@ def _validate_providers(providers, families, fail) -> None:
 #   id=allocator-providers@load_provider_data,
 #   slice_labels=opc-allocator,opc-runtime-code,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, the exact models catalog (maker family, optional declared integer window, and optional trimmed pool_model), background_work ({standing_roles, rows, launchers}), display names, model variants and twins, Claude subscription tokens, rules, peak clocks, the unified provider refusal table, and the v2 subscription_families, providers (including optional capabilities.start_gate) and account_display_order catalog behind every billing, account and route reader.,
+#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, the exact models catalog (maker family, optional declared integer window, and optional trimmed pool_model), rows (declared codebook row codes), display names, model variants and twins, Claude subscription tokens, rules, peak clocks, the unified provider refusal table, and the v2 subscription_families, providers (including optional capabilities.start_gate) and account_display_order catalog behind every billing, account and route reader.,
 # ]
 @lru_cache(maxsize=8)
 def load_provider_data(path: str | Path | None = None) -> dict:
@@ -408,37 +399,32 @@ def load_provider_data(path: str | Path | None = None) -> dict:
     return data
 
 
-def background_work(*, path: str | Path | None = None) -> dict[str, dict[str, bool]]:
-    """Return a fresh copy of the declared ``background_work`` table (``standing_roles``, ``rows``, ``launchers``)."""
-    return copy.deepcopy(load_provider_data(path)["background_work"])
-
-
-def declared_rows(*, path: str | Path | None = None) -> dict[str, bool]:
-    """Return a fresh copy of the sole codebook row table ``background_work.rows``."""
-    return copy.deepcopy(load_provider_data(path)["background_work"]["rows"])
+def declared_rows(*, path: str | Path | None = None) -> tuple[str, ...]:
+    """Return the declared codebook row codes from ``config/allocator-providers.json`` ``rows``."""
+    return tuple(load_provider_data(path)["rows"])
 
 
 # @beacon[
 #   id=allocator-providers@validate_row,
 #   slice_labels=opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Sole shared validator for sessions.row codebook membership against config/allocator-providers.json background_work.rows: returns bool (True=background, False=foreground) and raises ValueError on any non-string or undeclared code.,
+#   comment=Sole shared validator for sessions.row codebook membership against config/allocator-providers.json rows: returns the validated code string and raises ValueError on any non-string or undeclared code.,
 # ]
 def validate_row(
     value: object,
     *,
     path: str | Path | None = None,
-    rows: Mapping[str, bool] | None = None,
+    rows: Collection[str] | None = None,
     where: str = "row",
-) -> bool:
-    """Validate one codebook row against ``background_work.rows``; return its background flag or raise ValueError."""
-    table = rows if rows is not None else load_provider_data(path)["background_work"]["rows"]
+) -> str:
+    """Validate one codebook row against ``rows``; return the code or raise ValueError."""
+    table = rows if rows is not None else load_provider_data(path)["rows"]
     if not isinstance(value, str) or value not in table:
         raise ValueError(
-            f"undeclared_background_row: {where}={value!r} is not declared in background_work.rows "
+            f"undeclared_row: {where}={value!r} is not declared in rows "
             "(run `oc.sh seat rows` for valid codes)"
         )
-    return bool(table[value])
+    return value
 
 
 # ---------------------------------------------------------------------------- subscription & billing catalog

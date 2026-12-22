@@ -27,7 +27,6 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import anchor_ids  # noqa: E402
-import background_seat_policy  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_seat  # noqa: E402
 import oc_seat_posture  # noqa: E402
@@ -324,19 +323,13 @@ def run_step(
 
             # Exact oc_seat.cmd_dispatch path -> oc_seat.dispatch_two_tx (no_wait=True, ring to program:[ap:P]).
             try:
-                neon_allowed = oc_seat._check_neon_allowed(
-                    own=background_seat_policy.Classification(
-                        row=job["row"],
-                        launcher="oc_seat.dispatch",
-                    ),
-                )
+                oc_seat._validate_cli_row(job["row"])
                 choice = oc_seat_posture.choose_seat(
                     role,
                     canon_program,
                     job["agent"],
                     job["model"],
                     job["variant"],
-                    neon_allowed,
                     ladder=job["ladder"],
                     room=target_room,
                     catalog=eff_catalog,
