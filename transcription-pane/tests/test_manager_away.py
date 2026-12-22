@@ -210,10 +210,27 @@ def test_control_routes_use_actual_door_and_genuine_revision_cas(app, tmp_path, 
         code, refused = srv.call("POST", "/api/away/retry", payload, headers=headers)
         assert code == 409 and refused["status"] == "away_moved", refused
         assert Room.over(store).manager_away()["data"]["revision"] == revision + 1
+        # Rev 13: Retry in not_holding with a pending release, and Hold while a release is pending.
+        dan_row, _ = ManagerAway(store).insert_dan_report(
+            OPERATION, "Fixture Dan report", attested_actor=True, door=held["control"]["door"],
+        )
+        with store.write("state") as tx:
+            from engine.msg import worker
+            tx.execute("UPDATE messages SET state='passing', passed_to=? WHERE id=?", (PRIMARY_M444, dan_row["id"]))
+            worker._record_passed(tx, row=dan_row, passed_to=PRIMARY_M444, cas=("state='passing'", ()), now=1700000100.0)
+        nh = Room.over(store).manager_away()["data"]
+        assert nh["mode"] == "not_holding" and nh["record"]["operation"] == OPERATION
+        code, retried_nh = srv.call(
+            "POST", "/api/away/retry", {"operation": OPERATION, "expectedRevision": nh["revision"]}, headers=headers,
+        )
+        assert code == 200 and retried_nh["control"]["mode"] == "not_holding", retried_nh
+        op2 = "00000000-0000-4000-8000-000000000009"
+        code, held2 = srv.call("POST", "/api/away/set", {"hold": True, "requestId": op2}, headers=headers)
+        assert code == 200 and held2["control"]["mode"] == "holding" and held2["control"]["operation"] == op2, held2
         ManagerAway(store).insert_report(OPERATION, "[ap:AAAAAA]", "Fixture report",
                                         attested_actor=True, door=held["control"]["door"])
         code, refused = srv.call("POST", "/api/away/retry",
-                                 {"operation":OPERATION,"expectedRevision":revision+1}, headers=headers)
+                                 {"operation":OPERATION,"expectedRevision":held2["control"]["revision"]}, headers=headers)
         assert code == 409 and refused["status"] == "report_already_exists", refused
         assert server.write_class("/api/away/set") == server.write_class("/api/away/retry") == "A"
         assert {"/api/away/set","/api/away/retry"} <= server.MUTATION_PATHS
@@ -224,25 +241,84 @@ def test_control_routes_use_actual_door_and_genuine_revision_cas(app, tmp_path, 
 @pytest.mark.parametrize("door", ["loopback", "cloudflare", "paired"])
 @pytest.mark.parametrize("exact", [False, True])
 def test_ordinary_send_releases_and_reports_post_fence_arrivals(app, tmp_path, monkeypatch, door, exact):
+    """Rev 13 case 1: with a held message, the Send is not a member and answers after_release."""
     store, _retries = control_fixture(tmp_path, monkeypatch)
     try:
         headers = door_headers(store, door)
         srv = app(store=store, access_verifier=verifier())
         assert srv.call("POST", "/api/away/set", {"hold":True,"requestId":OPERATION}, headers=headers)[0] == 200
+        held_door = ("loopback" if door == "loopback" else
+                     "paired:cred-away" if door == "paired" else "cloudflare_access:dan@example.test")
+        held_msg, _ = Mail(store).send(
+            kind="notice", to="role:primary", key="held-before-dan-send",
+            body="Routine message held before Dan's Send", attested_actor=True, act="mail", door=held_door,
+        )
         body = {"target":f"session:{PRIMARY_M444}" if exact else "role:primary",
                 "messageUuid":"ordinary-return","submitted":"I am back"}
         code, first = srv.call("POST", "/api/send", body, headers=headers)
         assert code == 200 and first["release"]["ok"] is True, first
+        assert first["release"]["disposition"] == "after_release", first
         current = Room.over(store).manager_away()["data"]
-        assert current["mode"] == "catching_up" and current["through"] >= first["message"]["id"]
+        assert current["mode"] == "catching_up" and current["through"] == first["message"]["id"] - 1
         assert current["member_count"] == 1
+        batch = Room.over(store).manager_away_batch(OPERATION)["data"]
+        assert batch["descriptor"]["members"] == [held_msg["id"]]
+        assert first["message"]["id"] not in batch["descriptor"]["members"]
+        assert current["arrived_since_release"] == 1
         code, later = srv.call("POST", "/api/send", {**body,"messageUuid":"post-fence"}, headers=headers)
         assert code == 200 and later["release"]["disposition"] == "after_release", later
-        assert Room.over(store).manager_away()["data"]["arrived_since_release"] == 1
+        assert Room.over(store).manager_away()["data"]["arrived_since_release"] == 2
         code, again = srv.call("POST", "/api/send", body, headers=headers)
         assert code == 200 and again["message"]["id"] == first["message"]["id"]
         assert again["created"] is False
         assert Room.over(store).manager_away()["data"]["revision"] == current["revision"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("door", ["loopback", "cloudflare", "paired"])
+@pytest.mark.parametrize("exact", [False, True])
+def test_ordinary_send_on_empty_hold_releases_empty_and_is_claimable_at_once(app, tmp_path, monkeypatch, door, exact):
+    """Rev 13 case 2: with nothing else held, Send releases empty and is claimable at once."""
+    from engine.msg import worker
+
+    store, _retries = control_fixture(tmp_path, monkeypatch)
+    try:
+        headers = door_headers(store, door)
+        srv = app(store=store, access_verifier=verifier())
+        assert srv.call("POST", "/api/away/set", {"hold": True, "requestId": OPERATION}, headers=headers)[0] == 200
+        body = {"target": f"session:{PRIMARY_M444}" if exact else "role:primary",
+                "messageUuid": "empty-hold-return", "submitted": "I am back with nothing held"}
+        code, first = srv.call("POST", "/api/send", body, headers=headers)
+        assert code == 200 and first["release"]["ok"] is True, first
+        assert first["release"]["disposition"] == "release_accepted", first
+        current = Room.over(store).manager_away()["data"]
+        assert current["mode"] == "not_holding" and current["member_count"] == 0 and current["record"] is None
+        assert store.read("SELECT id FROM messages WHERE key GLOB 'away-batch:*'") == []
+        from engine.state import cutover, messages as state_messages
+        for _name, ensure in cutover.KEPT_SCHEMA_ENSURERS:
+            ensure(store)
+        with store.write("state") as tx:
+            m1_row, _ = state_messages.insert_message(
+                tx, key=f"first:{PRIMARY_M444}", kind="steer", sender="engine", to=PRIMARY_M444,
+                body="First input", delivery="steer", wake="now", now=1699999000.0,
+            )
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to=?, passed_seq=1, passed_at=1699999000.0, "
+                "generation=1, native_id='nat-first-m444' WHERE id=?",
+                (PRIMARY_M444, m1_row["id"]),
+            )
+            tx.execute("UPDATE sessions SET seat_input=?, covered_seq=1 WHERE id=?", (m1_row["id"], PRIMARY_M444))
+        boot_file = tmp_path / "boot_id"
+        boot_file.write_text("boot-adapter\n", encoding="utf-8")
+        with store.write("state") as tx:
+            row = dict(tx.execute("SELECT * FROM messages WHERE id=?", (first["message"]["id"],)).fetchone())
+            assert ManagerAway.delivery_hold(tx, row) == "none"
+            admitted, reason, *_ = worker.check_claim_predicates(
+                tx, row, now=1800000000.0, read_proc=lambda *a, **kw: "alive",
+                boot_id_path=boot_file, catalog={},
+            )
+            assert admitted is True and reason is None, (admitted, reason)
     finally:
         store.close()
 
@@ -435,9 +511,6 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
                 dan_tmp = dan_path.with_suffix(".md.tmp-publish")
                 dan_tmp.write_text("**Nothing needs you right now.**\n", encoding="utf-8")
                 dan_tmp.replace(dan_path)
-                status_code, status_payload = srv.call("GET", "/api/away/status", headers=headers)
-                status_during_http["code"] = status_code
-                status_during_http["payload"] = status_payload
                 return
             _insert_session(store_arg, proc, "agy-app-uuid-writer", engine="antigravity",
                             role="catch-up", pid=4899, alive=True)
@@ -458,6 +531,9 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
             tmp_digest = digest_path.with_suffix(".md.tmp-publish")
             tmp_digest.write_text(f"Complete digest for M-{original['id']}.\n", encoding="utf-8")
             tmp_digest.replace(digest_path)
+            status_code, status_payload = srv.call("GET", "/api/away/status", headers=headers)
+            status_during_http["code"] = status_code
+            status_during_http["payload"] = status_payload
 
         def capture(text, operation, parent_handle):
             captures.append((operation, parent_handle))
@@ -506,16 +582,16 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
         assert released_msg["author_kind"] == "app_notice"
         assert descriptor_row["ok"] is True
         assert starts == [
-            f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1",
             f"hold-manager-writer:{expected_operation}:{release_rev}:dan:m1",
+            f"hold-manager-writer:{expected_operation}:{release_rev}:0:m1",
         ]
         assert parsed == [
             {
-                "operation": expected_operation, "revision": release_rev, "chunk": 0,
+                "operation": expected_operation, "revision": release_rev, "chunk": "dan",
                 "phase": "m1", "covered_seq": None,
             },
             {
-                "operation": expected_operation, "revision": release_rev, "chunk": "dan",
+                "operation": expected_operation, "revision": release_rev, "chunk": 0,
                 "phase": "m1", "covered_seq": None,
             },
         ]
@@ -525,8 +601,8 @@ def test_app_away_set_canonicalizes_uuid_forms_through_real_adapter_and_catch_up
         assert [w["chunk"] for w in writers_during] == [0, "dan"]
         assert writers_during[0]["operation"] == expected_operation
         assert writers_during[0]["revision"] == release_rev
-        assert writers_during[0]["m1"]["key"] == starts[0]
-        assert writers_during[1]["m1"]["key"] == starts[1]
+        assert writers_during[0]["m1"]["key"] == starts[1]
+        assert writers_during[1]["m1"]["key"] == starts[0]
         assert result["ok"] is True and result["code"] == 0 and result["created"] is True
         assert captures == [(expected_operation, PRIMARY_SOCKET)]
         assert report_row["ok"] is True and report_row["data"]["ref"] == "[ap:REPORT]"

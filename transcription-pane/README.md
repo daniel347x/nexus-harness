@@ -3393,22 +3393,27 @@ outside. It is one control and one reading: `away-mode.js` names that item to th
 (`OCTitleBarItem.mount`, `sheetTrigger` → `mountSheet`).
 
 **Hold** and **Release** use CLASS_A `POST /api/away/set` with exactly
-`{hold:boolean, requestId:string}`. Hold uses the UUID as its operation; Release reads the
-current operation fresh and calls the shared release act, bringing Dan's Simple English report
-with a link to the full record. **Retry** is offered only for a fresh,
-reportless Catching up reading and posts exactly `{operation, expectedRevision}` to CLASS_A
-`/api/away/retry`. The one product adapter calls `ManagerAway.retry_catch_up`; a stale revision
+`{hold:boolean, requestId:string}`. Hold uses the UUID as its operation. Release brings Dan's
+Simple English report as soon as it is written, and ordinary Mail flows again from then on.
+The full lossless record follows by itself, as one line with its link. Hold can be pressed
+again at any time, also while a record is still being written. An ordinary main Send to the
+current primary also releases after its Mail row commits, and that message follows the report.
+**Retry** writes again what a release has not sent yet, and is offered until the full record is
+sent; it posts `{operation, expectedRevision}` to CLASS_A `/api/away/retry` (where `operation`
+is the pending release in `record` and `expectedRevision` is the current control revision).
+The one product adapter calls `ManagerAway.retry_catch_up`; a stale revision
 refuses rather than starting another writer. A returned control revision is an act receipt,
 not report completion, and a failed later status read remains visible beside that receipt.
 Both routes pass the existing verified request door into the published shared owner.
 Only these two CLASS_A controls additionally admit desktop loopback; other Dan-door
 requirements remain unchanged. No App route starts a unit.
 
-An ordinary Send to the current primary is a release act after Mail commits. Its row is
-evaluated by the shared hold predicate, never by a browser count. A row after an existing
-release fence stays held for delivery after that report; it is not silently added to the batch.
-If release fails, HTTP 200 still preserves the committed Mail row and its M-id alongside the
-named release error. The UI shows that distinction; existing retained-id adapters reuse
+An ordinary Send to the current primary is a release act after Mail commits, evaluated by the
+shared hold predicate rather than a browser count, and leaves that Send out of the batch so it
+follows Dan's report (or delivers immediately when nothing else was held). A row after an
+existing release fence stays held until Dan's report passes; it is not silently added to the
+batch. If release fails, HTTP 200 still preserves the committed Mail row and its M-id alongside
+the named release error. The UI shows that distinction; existing retained-id adapters reuse
 their message id on an explicit retry. Emergency Send never initiates release.
 
 This is private source work. The status/retry adapters and App provenance/config still need

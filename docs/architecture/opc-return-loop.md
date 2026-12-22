@@ -119,8 +119,8 @@ flowchart TB
     EXACT -->|"yes"| REC
     EXACT -->|"no"| UNKNOWN
     LIVE["pass_one outcome: adapter written"] --> REC
-    REC["msg.worker._record_passed: the one passed transition<br/>under the caller's witness CAS"] --> BATCH{"root key catch-up:&lt;op&gt;<br/>and passed_to holds role:primary?"}
-    BATCH -->|"yes"| BLOCK["ManagerAway.batch_outcome_rows: waiting members, then aliases<br/>each: passed, passed_to, passed_at, next passed_seq<br/>report envelope passed last, highest passed_seq<br/>ManagerAway.complete: catching_up -> not_holding"]
+    REC["msg.worker._record_passed: the one passed transition<br/>under the caller's witness CAS"] --> BATCH{"root key catch-up:&lt;op&gt;[:dan]<br/>and passed_to holds role:primary?"}
+    BATCH -->|"yes"| BLOCK["ManagerAway.batch_outcome_rows: the record's waiting members, then aliases; none for his report<br/>each: passed, passed_to, passed_at, next passed_seq<br/>the message itself passed last, highest passed_seq<br/>ManagerAway.complete: a control still catching_up on op -> not_holding"]
     BATCH -->|"no"| ONE["passed, passed_at, next passed_seq"]
     BLOCK --> CARRY["Same transaction: _maybe_carry_on_holder_change"]
     ONE --> CARRY
@@ -134,7 +134,7 @@ The three evidence adapters now call **one** `msg.worker._record_passed` inside 
 | `engine.msg.worker.settle_one` | Dead marked OpenCode claim and exact native inbox ID | Dead claim witness and non-null mark |
 | `Mail.step._settle_neon` in `engine/msg/store.py` | Dead marked Neon claim with recorded `replied_at`, including errors | Dead claim witness, non-null mark and recorded reply |
 
-`_record_passed` reads the witness CAS before any member write, assigns each passed row its one per-recipient sequence, and runs the existing holder-change carry. A catch-up report to the current primary passes its waiting members in descriptor order, then aliases in id order, then the report last, and completes the matching control. All effects share the existing `BEGIN IMMEDIATE` transaction; a failure rolls them all back. No native witness or generation is copied to members or aliases, and no passed sequence is rewritten.
+`_record_passed` reads the witness CAS before any member write, assigns each passed row its one per-recipient sequence, and runs the existing holder-change carry. Dan's report (`catch-up:<op>:dan`) passes with no member and ends the hold. A catch-up record message (`catch-up:<op>`) to the current primary passes its waiting members in descriptor order, then aliases in id order, then the record message last, and completes any matching catching_up control. All effects share the existing `BEGIN IMMEDIATE` transaction; a failure rolls them all back. No native witness or generation is copied to members or aliases, and no passed sequence is rewritten.
 
 A recorded Neon reply may be successful or erroneous: this settlement still checks `replied_at`, not `reply_error`. Passed delivery, native reply, coverage and semantic answering remain separate facts. OpenCode settlement alone calls the native inbox; `Mail.step` makes no engine/host calls.
 
@@ -142,41 +142,43 @@ A recorded Neon reply may be successful or erroneous: this settlement still chec
 
 ```mermaid
 flowchart TB
-    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold · begin_catch_up · retry_catch_up(op, expected_revision) · insert_report<br/>explicit caller-set door forwarded for app: callers (None for non-App); F4 X14 validates &amp; writes messages.door"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
+    ACT["Explicit acts: role:primary holder, or attested unit act away_control<br/>ManagerAway.set_hold (any mode but holding) · begin_catch_up(op, before=) · retry_catch_up(op, expected_revision) · insert_dan_report · insert_report<br/>explicit caller-set door forwarded for app: callers (None for non-App); F4 X14 validates &amp; writes messages.door"] --> INS["state.messages._insert_message_impl (sole INSERT)<br/>reserved families away: · away-batch: · catch-up: · emergency:"]
     SEND["Mail.send(…, emergency=True)<br/>send_message -> emergency_key after attestation, wake now"] --> INS
-    INS --> CTRL[("kind='away' control away:&lt;n&gt;<br/>supersedes chain; current = not superseded<br/>retry_catch_up advances catching_up revision while report absent")]
+    INS --> CTRL[("kind='away' control away:&lt;n&gt;<br/>supersedes chain; current = not superseded<br/>the mode says only whether ordinary Mail is held<br/>a Retry repeats the current mode and adds retry=op")]
     INS --> DESC[("kind='away' descriptor away-batch:&lt;op&gt;<br/>through + members[]; waiting, permanent")]
-    INS --> REP[("notice catch-up:&lt;op&gt;; ref = report AP")]
+    INS --> REP[("notice catch-up:&lt;op&gt;:dan = Dan's report, no ref, no members<br/>notice catch-up:&lt;op&gt; = one line, ref = record AP, carries the batch")]
     CTRL --> HOLD["ManagerAway.delivery_hold(tx, row)<br/>not current-primary · holder's seat_input · emergency:/catch-up: root -> none<br/>member or carry:&lt;id&gt; alias -> batch_alias_pending<br/>holding or catching_up -> away_held"]
     DESC --> HOLD
-    HOLD --> CLAIM["check_claim_predicates<br/>kind away -> away_internal · existing gates · evaluate_wake<br/>hold -> manager_away / batch_alias_pending<br/>FIFO skips kind away; bypass candidates skip held rows"]
+    HOLD --> CLAIM["check_claim_predicates<br/>kind away -> away_internal · existing gates · evaluate_wake<br/>hold -> manager_away / batch_alias_pending<br/>FIFO skips kind away and every held row, for every candidate"]
     HOLD --> RECOV["due_waiting_messages(exclude_away_held) &lt;- sessions.recovery_work"]
-    HOLD --> ROOM["Room.manager_away (+ revision, control_id, control_sender, control_created_at)<br/>Room.manager_away_batch"]
+    HOLD --> ROOM["Room.manager_away (+ revision, control_id, control_sender, control_created_at, record)<br/>Room.manager_away_batch"]
     REP --> CLAIM
     CLAIM --> PASS["pass_one -> _record_passed (§2)"]
     DESC --> PASS
-    CTRL --> KEEP["Keeper.run_pass after Mail, outside SQLite<br/>current operation + report key + actual unit<br/>failed unit: exact current-revision chunk-0 M1 only"]
+    DESC & CTRL & REP --> PEND["ManagerAway.pending_record<br/>descriptor without its catch-up:&lt;op&gt; message, in any mode<br/>newest Release or Retry first"]
+    PEND --> KEEP["Keeper.run_pass after Mail, outside SQLite<br/>pending release + actual unit<br/>failed unit: exact chunk-0 M1 of its revision only"]
+    PEND --> ROOM
     KEEP -->|"loaded inactive; or stable failed with exact M1 not_found"| UNIT["oc-catch-up.service · on_demand_job · no timer<br/>systemd transient retry: exit 1 / 300 s<br/>terminal PARTIAL: exit 2 / explicit revision Retry"]
     UNIT --> PACK["oc_away.run: Room descriptor + stable original rows<br/>canonical JSON + SHA-256 · whole-message 96 KiB chunks<br/>mutable outcomes and bypasses in separate manifests"]
-    PACK --> WR["Record writers, one per chunk, all started in part order before waiting<br/>hold-manager-writer:operation:revision:chunk:m1<br/>waited in part order; atomic digest + covering done stop"]
-    PACK --> DANW["Dan's writer, one per revision, started after chunk-0 M1<br/>hold-manager-writer:operation:revision:dan:m1<br/>quick-opus56-xhigh, then quick-neon-xhigh · never GPT<br/>agents/prompts/catch_up_dan.md · atomic report.md + covering done stop"]
+    PACK --> DANW["Dan's writer, one per revision, started first<br/>none once catch-up:&lt;op&gt;:dan exists<br/>hold-manager-writer:operation:revision:dan:m1<br/>quick-opus56-xhigh, then quick-neon-xhigh · never GPT<br/>agents/prompts/catch_up_dan.md · atomic report.md + covering done stop"]
+    PACK --> WR["Record writers, one per chunk, all started in part order before waiting<br/>hold-manager-writer:operation:revision:chunk:m1<br/>waited in part order, after his half; atomic digest + covering done stop"]
     TALK["Room.seat(role:primary) + Room.seat_by_number(N-1)<br/>oc_claude_view.conversation: one decoder per engine<br/>user + assistant prose with times · unreadable = labelled unavailable"] --> DANW
     WR & DANW --> INPUT["Armed Room watch, then off-snapshot public per-input read<br/>newest input = keyed M1 / continuation, then its exact carry:&lt;id&gt; chain<br/>OpenCode: Room.opencode_input_turn · Neon: Room.neon_input_turn · Claude: Room.claude_input_turn<br/>turn_open / in_inbox wait · first ended turn: one ordinary continuation<br/>record writer: not_known exits 1, ended continuation = terminal PARTIAL<br/>Dan's writer: either one = his half missing, the record goes on"]
     INPUT --> WR & DANW
+    DANW -->|"verified report.md, or the exact reason it is missing"| MSG["First message, at once: his report, or the line that it is missing<br/>record follows · count of arrivals since release · one line for the Manager"]
+    MSG -->|"ManagerAway.insert_dan_report only"| REP
     WR -->|"all chunks verified; stable packet rebuilt before capture"| HOME["Room.seat(role:primary) -> Room.session(holder, live=False).socket<br/>read now · missing/unresolvable = terminal PARTIAL exit 2"]
     HOME --> CAP["Immutable report AP under current primary holder's declared socket<br/>capture error incl frozen_target = exit 2 · no fallback<br/>complete manifest + verbatim packet + live inputs<br/>exact NEXUS note readback and hash"]
-    DANW -->|"verified report.md, or the exact reason it is missing"| MSG["Message body: Dan's report, or the line that it is missing<br/>count of arrivals since release · one link to the full record"]
-    CAP -->|"second stable rebuild before insertion"| MSG
-    MSG -->|"ManagerAway.insert_report only"| REP
+    CAP -->|"second stable rebuild before insertion; ManagerAway.insert_report only"| REP
 ```
 
-The release fences `MAX(messages.id)` and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until the report outcome, then use ordinary Mail with no next batch. The message says how many arrivals follow it. Member aliases use the existing deterministic `carry:<id>` chain and wait for the report carry. Exact former-primary addresses are never rewritten.
+The release fences `MAX(messages.id)` (or `before - 1` when an App Send releases, leaving that Send out of the batch) and records only due, non-superseded, away-held rows in one immutable descriptor. Future wakes remain intact; arrivals after release wait until Dan's report has passed, then use ordinary Mail with no next batch, while the held members wait for the record's message. His first message says how many arrivals follow it. Member aliases use the existing deterministic `carry:<id>` chain and wait for the record carry. Exact former-primary addresses are never rewritten.
 
 Every `kind='away'` body is durable control or membership state, not delivered content: `drop_body` and `Room.droppable_bodies` exclude it even after withdrawal or supersession. `mark_restored` excludes away records from its uncertainty snapshot, so waiting internal rows stay waiting and receive no `restored:` notice. This is the owner clarification in [ap:7KTLPM]; ordinary Mail retention and restore treatment are unchanged.
 
-`state.messages.emergency_key(sender, caller_key)` is the one canonical builder, including for dedupe prechecks ([ap:AMHI6K]). Emergency declaration bypasses only the away hold, never recipient, native, halt or wake gates. An uncertain bypass message gets an engine-minted emergency notice; an active catch-up report can be resent through existing uncertainty resolution but cannot be dropped while catching up.
+`state.messages.emergency_key(sender, caller_key)` is the one canonical builder, including for dedupe prechecks ([ap:AMHI6K]). Emergency declaration bypasses only the away hold, never recipient, native, halt or wake gates. An uncertain bypass message gets an engine-minted emergency notice; an active catch-up message (`catch-up:<op>` or `catch-up:<op>:dan`) can be resent through existing uncertainty resolution but cannot be dropped while its operation is catching up or while any member or alias of its release still waits.
 
-`retry_catch_up` admits the existing primary or attested `away_control` actor, then checks mode, operation, descriptor, report absence and expected revision in one state transaction. It appends `away:<rev+1>` in `catching_up` without changing the release population. Once the report exists, Mail owns delivery and uncertainty resolution; `_record_passed` completes the latest retry revision. All four public `ManagerAway` acts accept explicit keyword-only `door` for attested `app:` callers (`None` for non-App callers and engine-internal `complete`) and pass it to `state.messages.insert_message`, leaving F4 X14 (`x14_record_door_and_provenance`) as the sole door validator and writer (`[ap:E76DXE]`).
+`retry_catch_up` admits the existing primary or attested `away_control` actor, then checks the release descriptor, absent record message and expected revision in one state transaction (regardless of current mode). It appends `away:<rev+1>` repeating the current control's mode, operation and `away_since` with `retry=<operation>`, without changing the release population. Once the record message exists, Mail owns delivery and uncertainty resolution; `_record_passed` completes any matching catching_up control. All five public `ManagerAway` acts (`set_hold`, `begin_catch_up`, `retry_catch_up`, `insert_dan_report`, `insert_report`) accept explicit keyword-only `door` for attested `app:` callers (`None` for non-App callers and engine-internal `complete`) and pass it to `state.messages.insert_message`, leaving F4 X14 (`x14_record_door_and_provenance`) as the sole door validator and writer (`[ap:E76DXE]`).
 
 `oc_away.status` is the shared App/CLI adapter: shared away facts remain unchanged, while unit, writer Mail/session/public-input-turn and report diagnostics remain separately labelled. `oc_away.retry` invokes the existing expected-revision CAS act, preserving its accepted control separately from the later status read. Keeper does not call this rich adapter or scan writer history.
 

@@ -16,7 +16,7 @@
     for(const [kind,width] of [['desktop',1200],['phone',390],['phone',320]]) {
       const html=await(await fetch(new URL(kind==='phone'?'m.html':'index.html',base))).text();
       const page=await(await fetch(new URL(kind==='phone'?'m.js':'app.js',base))).text();
-      const fx=window.awayFixture={reads:0,ticks:[],posts:[],revision:0,reading:{ok:true,data:{mode:'not_holding',revision:null,report:null,
+      const fx=window.awayFixture={reads:0,ticks:[],posts:[],revision:0,reading:{ok:true,data:{mode:'not_holding',revision:null,report:null,record:null,
         unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]},report_message:null}}};
       const mock=`<script>
         const fx=parent.awayFixture;
@@ -27,8 +27,11 @@
             if(fx.rejectNext){fx.rejectNext=false;body={ok:false,status:'away_moved',error:'Fixture stale revision'};status=409;}
             else {
               fx.revision++;
-              const data={...fx.reading.data,mode:payload.hold===true?'holding':'catching_up',
-                operation:payload.hold===true?payload.requestId:fx.reading.data.operation,revision:fx.revision,report:null,held_count:7};
+              const nextMode=url==='/api/away/retry'?fx.reading.data.mode:(payload.hold===true?'holding':'catching_up');
+              const nextOp=url==='/api/away/retry'?fx.reading.data.operation:(payload.hold===true?payload.requestId:fx.reading.data.operation);
+              const nextRecord=url==='/api/away/retry'?{...fx.reading.data.record,revision:fx.revision}
+                :(payload.hold===true?fx.reading.data.record:{operation:nextOp,revision:fx.revision,member_count:7,dan_report:null});
+              const data={...fx.reading.data,mode:nextMode,operation:nextOp,revision:fx.revision,report:null,held_count:7,record:nextRecord};
               fx.reading={ok:true,data};
               body={ok:true,control:{revision:fx.revision,mode:data.mode},
                 status:fx.statusFailure?{ok:false,error:{code:'later_read_failed',message:'Fixture later status unavailable'}}:fx.reading};status=200;
@@ -60,12 +63,30 @@
       if(kind==='phone')check(kind+' '+width+': away status is outside the unchanged warning stack',
         !d.querySelector('[data-phone-warning-list]').contains(controller.box));
       fx.reading={ok:true,data:{mode:'catching_up',revision:2,report:null,operation:'00000000-0000-4000-8000-000000000008',member_count:11,through:38,arrived_since_release:3,pending_batch_aliases:2,
+        record:{operation:'00000000-0000-4000-8000-000000000008',revision:2,member_count:11,dan_report:null},
         unit:{ok:true,active_state:'failed',exec_main_code:'1',exec_main_status:'2'},writers:{ok:true,data:[{revision:2,chunk:0,
           input_turn:{ok:true,data:{state:'turn_ended',source:'generation_drained',outcome:'ended_without_reply',error:null,reason:null}}}]},report_message:null}};
       await controller.poll();
       const reading=d.querySelector('[data-away-reading]').textContent;
-      check(kind+' '+width+': batch and later arrivals stay separate and terminal PARTIAL retains its source',
+      check(kind+' '+width+': batch, pending release line and later arrivals stay separate and terminal PARTIAL retains its source',
+        reading.includes('Still coming from the last release: your report and the full record (11 messages).')&&
         reading.includes('Active batch: 11 messages through M-38')&&reading.includes('Arrivals since release: 3')&&reading.includes('terminal PARTIAL')&&reading.includes('generation_drained'));
+      check(kind+' '+width+': catching_up offers Hold beside Retry',
+        !!d.querySelector('[data-away-action="hold"]')&&!!d.querySelector('[data-away-action="retry"]'));
+      fx.reading={ok:true,data:{mode:'not_holding',revision:3,report:null,operation:'00000000-0000-4000-8000-000000000008',
+        record:{operation:'00000000-0000-4000-8000-000000000008',revision:2,member_count:11,dan_report:{id:41,state:'passed'}},
+        unit:{ok:true,active_state:'active'},writers:{ok:true,data:[]},report_message:null}};
+      await controller.poll();
+      check(kind+' '+width+': after Dan report passes, not_holding shows full-record line and Hold beside Retry',
+        d.querySelector('[data-away-reading]').textContent.includes('Still coming from the last release: the full record (11 messages).')&&
+        !!d.querySelector('[data-away-action="hold"]')&&!!d.querySelector('[data-away-action="retry"]'));
+      fx.reading={ok:true,data:{mode:'holding',revision:4,held_count:2,report:null,operation:'00000000-0000-4000-8000-000000000009',
+        record:{operation:'00000000-0000-4000-8000-000000000008',revision:2,member_count:11,dan_report:{id:41,state:'passed'}},
+        unit:{ok:true,active_state:'active'},writers:{ok:true,data:[]},report_message:null}};
+      await controller.poll();
+      check(kind+' '+width+': holding with a pending release shows full-record line and Release beside Retry',
+        d.querySelector('[data-away-reading]').textContent.includes('Still coming from the last release: the full record (11 messages).')&&
+        !!d.querySelector('[data-away-action="release"]')&&!!d.querySelector('[data-away-action="retry"]'));
       fx.reading={ok:false,error:{code:'core_read_failed',message:'Fixture Room unavailable'}};
       await controller.poll();
       check(kind+' '+width+': failed reading is unavailable rather than stale Holding or an invented mode',
@@ -78,8 +99,9 @@
       d.dispatchEvent(new w.Event('visibilitychange'));
       await until(()=>fx.reads===hiddenReads+1);
       check(kind+' '+width+': becoming visible makes one fresh status request',fx.reads===hiddenReads+1);
-      fx.reading={ok:true,data:{mode:'not_holding',revision:null,report:null,unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]}}};
+      fx.reading={ok:true,data:{mode:'not_holding',revision:null,report:null,record:null,unit:{ok:true,active_state:'inactive'},writers:{ok:true,data:[]}}};
       await controller.poll();
+      check(kind+' '+width+': no Retry when record is null',!d.querySelector('[data-away-action="retry"]'));
       if(controller.trigger&&controller.trigger.getAttribute('aria-expanded')!=='true')controller.trigger.click();
       const holdButton=d.querySelector('[data-away-action="hold"]');
       holdButton.scrollIntoView({block:'center'});
@@ -108,10 +130,12 @@
       await controller.act('retry');
       check(kind+' '+width+': stale revision refusal is visible with one POST and no automatic Retry',
         fx.posts.length===4&&d.querySelector('[data-away-action-result]').textContent.includes('away_moved'));
-      fx.reading={ok:true,data:{...fx.reading.data,report:{id:99,state:'waiting'}}};
+      fx.reading={ok:true,data:{...fx.reading.data,report:{id:99,state:'waiting'},record:null}};
       await controller.poll();
-      check(kind+' '+width+': a present report removes Retry without disabling the independent emergency choice',
-        !d.querySelector('[data-away-action="retry"]')&&!choice.disabled);
+      check(kind+' '+width+': clearing record removes Retry without disabling Hold or the independent emergency choice',
+        !d.querySelector('[data-away-action="retry"]')&&!!d.querySelector('[data-away-action="hold"]')&&!choice.disabled);
+      check(kind+' '+width+': Send summary uses rev 13 after-report wording',
+        w.OCAwayMode.sendSummary({message:{id:55},release:{ok:true,disposition:'after_release'}})==='Mail M-55 is committed and goes to the Manager right after your report.');
       if(kind==='phone'){
         check(kind+' '+width+': the pop-up fits the screen and Close ends it, giving the page back',controller.box.open&&controller.box.getBoundingClientRect().left>=0&&
           controller.box.getBoundingClientRect().right<=width+1&&(d.querySelector('[data-titlebar-sheet-close]').click(),!controller.box.open));

@@ -26,7 +26,7 @@ def _operation(value: str) -> str:
 #   id=msg.away@ManagerAway,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), public acts set_hold/begin_catch_up/retry_catch_up/insert_report forwarding explicit caller-set door for attested app: callers (None for non-App callers and engine complete) into state.messages.insert_message under unchanged F4 X14 validation, and the hold predicates (delivery_hold and is_held_now); it never writes an envelope's delivery fields.,
+#   comment=The one owner of Hold Manager Mail: kind='away' control revisions (away:<n>, current = not superseded), the immutable release descriptor (away-batch:<op>), public acts set_hold (any mode but holding)/begin_catch_up/retry_catch_up/insert_dan_report/insert_report forwarding explicit caller-set door for attested app: callers (None for non-App callers and engine complete) into state.messages.insert_message under unchanged F4 X14 validation, pending_record, and the hold predicates (delivery_hold and is_held_now); it never writes an envelope's delivery fields.,
 # ]
 class ManagerAway:
     """Own explicit hold acts and their message records; MailWorker alone records delivery outcomes."""
@@ -60,17 +60,88 @@ class ManagerAway:
         return row["id"], None
 
     @staticmethod
-    def _control(tx, current, operation, mode, away_since, sender, now, *, door=None):
+    def _control(tx, current, operation, mode, away_since, sender, now, *, door=None, retry=None):
         revision = 1 if current is None else current["revision"] + 1
+        payload = {"v": 1, "revision": revision, "operation": operation, "mode": mode, "away_since": away_since}
+        if retry is not None:
+            payload["retry"] = retry
         row, created = messages.insert_message(
             tx, key=f"away:{revision}", kind="away", sender=sender, to="role:primary",
-            body=_json({"v": 1, "revision": revision, "operation": operation, "mode": mode, "away_since": away_since}),
+            body=_json(payload),
             supersedes=None if current is None else current["id"], wake="now", delivery="steer", door=door, now=now,
             _mint=messages._AWAY_MINT,
         )
         if not created:
             raise StateRefused("away_moved", "the away control revision moved")
         return {**row, **json.loads(row["body"])}
+
+    # @beacon[
+    #   id=msg.away@ManagerAway.pending_record,
+    #   slice_labels=opc-away,opc-engine,
+    #   kind=ast,
+    #   comment=The one reader of what a release still has to write: a descriptor whose catch-up:<op> message does not exist, in any mode, newest Release or Retry first; the revision that names its writers, and the state of Dan's message.,
+    # ]
+    @staticmethod
+    def pending_record(tx, operation: str | None = None) -> dict[str, Any] | None:
+        if operation is not None:
+            descriptors = tx.execute(
+                "SELECT m.* FROM messages m WHERE m.key = ? "
+                "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.key = ?)",
+                (f"away-batch:{operation}", f"catch-up:{operation}"),
+            ).fetchall()
+        else:
+            descriptors = tx.execute(
+                "SELECT m.* FROM messages m WHERE m.key GLOB 'away-batch:*' "
+                "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.key = 'catch-up:' || substr(m.key, 12)) "
+                "ORDER BY m.id DESC"
+            ).fetchall()
+        if not descriptors:
+            return None
+        min_desc_id = min(int(d["id"]) for d in descriptors)
+        controls = [
+            (int(c["id"]), float(c["created_at"]), json.loads(c["body"]))
+            for c in tx.execute(
+                "SELECT id, created_at, body FROM messages WHERE key GLOB 'away:*' AND id > ? ORDER BY id ASC",
+                (min_desc_id,),
+            ).fetchall()
+        ]
+        candidates: list[dict[str, Any]] = []
+        for drow in descriptors:
+            desc_id = int(drow["id"])
+            desc = json.loads(drow["body"])
+            op = desc["operation"]
+            first_away_since = None
+            first_created_at = None
+            latest_revision = None
+            for cid, created_at, cbody in controls:
+                if cid <= desc_id:
+                    continue
+                retry_op = cbody.get("retry")
+                is_release_or_old_retry = (
+                    retry_op is None and cbody.get("mode") == "catching_up" and cbody.get("operation") == op
+                )
+                is_named_retry = retry_op == op
+                if is_release_or_old_retry and first_created_at is None:
+                    first_away_since = cbody.get("away_since")
+                    first_created_at = created_at
+                if is_release_or_old_retry or is_named_retry:
+                    latest_revision = int(cbody["revision"])
+            dan_row = tx.execute(
+                "SELECT id, state FROM messages WHERE key = ?", (f"catch-up:{op}:dan",),
+            ).fetchone()
+            candidates.append({
+                "operation": op,
+                "revision": latest_revision,
+                "through": desc["through"],
+                "member_count": len(desc["members"]),
+                "away_since": first_away_since,
+                "control_created_at": first_created_at,
+                "dan_report": (
+                    {"id": int(dan_row["id"]), "state": str(dan_row["state"])}
+                    if dan_row is not None else None
+                ),
+            })
+        return max(candidates, key=lambda item: (-1 if item["revision"] is None else item["revision"]))
 
     @staticmethod
     def _primary(tx):
@@ -164,7 +235,7 @@ class ManagerAway:
         with self.store.write("state") as tx:
             sender, effective_door = self._admit(tx, caller, env, attested_actor, door=door)
             current = self.current(tx)
-            if current is not None and current["mode"] in ("holding", "catching_up"):
+            if current is not None and (current["mode"] == "holding" or current["operation"] == operation):
                 return current
             now = float(self.clock())
             return self._control(tx, current, operation, "holding", now, sender, now, door=effective_door)
@@ -173,12 +244,14 @@ class ManagerAway:
     #   id=msg.away@ManagerAway.begin_catch_up,
     #   slice_labels=opc-away,
     #   kind=ast,
-    #   comment=Release act in one transaction: fences through = MAX(messages.id), selects waiting rows with id <= through via the shared ManagerAway.is_held_now(tx, row, now=now) rule, and writes the descriptor and catching_up (or not_holding when empty), forwarding explicit caller-set door for attested app: callers into both inserts.,
+    #   comment=Release act in one transaction: fences through = before - 1 (when before is passed, leaving Dan's return Send out of the batch) or MAX(messages.id), selects waiting rows with id <= through via the shared ManagerAway.is_held_now(tx, row, now=now) rule, and writes the descriptor and catching_up (or not_holding when empty), forwarding explicit caller-set door for attested app: callers into both inserts.,
     # ]
-    def begin_catch_up(self, operation, *, caller=None, env=None, attested_actor=False, door=None):
+    def begin_catch_up(self, operation, *, before=None, caller=None, env=None, attested_actor=False, door=None):
         operation = _operation(operation)
+        if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
+            raise StateRefused("invalid_argument", "before must be a positive integer")
         with self.store.write("state") as tx:
-            through = tx.execute("SELECT MAX(id) FROM messages").fetchone()[0]
+            through = (before - 1) if before is not None else tx.execute("SELECT MAX(id) FROM messages").fetchone()[0]
             sender, effective_door = self._admit(tx, caller, env, attested_actor, door=door)
             current = self.current(tx)
             if current is None or current["mode"] == "not_holding":
@@ -207,7 +280,7 @@ class ManagerAway:
     #   id=msg.away@ManagerAway.retry_catch_up,
     #   slice_labels=opc-away,
     #   kind=ast,
-    #   comment=Explicit attested catch-up retry act in one state tx: verifies catching_up for operation with descriptor, absent catch-up report, and expected_revision CAS, then appends away:<rev+1> in catching_up (forwarding explicit caller-set door for attested app: callers) leaving away-batch untouched.,
+    #   comment=Explicit attested catch-up retry act in one state tx: verifies a release descriptor for operation and absent catch-up:<op> record message in any mode plus expected_revision CAS, then appends away:<rev+1> repeating current mode/operation/away_since with retry=<operation> (forwarding explicit caller-set door for attested app: callers) leaving away-batch untouched.,
     # ]
     def retry_catch_up(
         self,
@@ -219,19 +292,15 @@ class ManagerAway:
         attested_actor: bool = False,
         door: str | None = None,
     ) -> dict[str, Any]:
-        """Append one attested retry revision for a reportless catch-up; preserve the release descriptor."""
+        """Append one attested retry revision for a pending release; repeat the current control and name retry."""
         operation = _operation(operation)
         if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
             raise StateRefused("invalid_argument", "expected_revision must be a positive integer")
         with self.store.write("state") as tx:
             sender, effective_door = self._admit(tx, caller, env, attested_actor, door=door)
             current = self.current(tx)
-            if current is None or current["mode"] != "catching_up":
+            if current is None or self._descriptor(tx, operation) is None:
                 raise StateRefused("not_catching_up", "there is no active catch-up")
-            if current["operation"] != operation:
-                raise StateRefused("operation_mismatch", "retry names a different hold operation")
-            if self._descriptor(tx, operation) is None:
-                raise StateRefused("not_catching_up", "the operation has no release descriptor")
             if tx.execute("SELECT id FROM messages WHERE key = ?", (f"catch-up:{operation}",)).fetchone() is not None:
                 raise StateRefused("report_already_exists", "catch-up report already exists; Mail owns its delivery")
             if current["revision"] != expected_revision:
@@ -240,17 +309,28 @@ class ManagerAway:
                 )
             now = float(self.clock())
             return self._control(
-                tx, current, operation, "catching_up", current["away_since"], sender, now, door=effective_door,
+                tx, current, current["operation"], current["mode"], current["away_since"],
+                sender, now, door=effective_door, retry=operation,
+            )
+
+    def insert_dan_report(self, operation, body, *, caller=None, env=None, attested_actor=False, door=None):
+        operation = _operation(operation)
+        with self.store.write("state") as tx:
+            sender, effective_door = self._admit(tx, caller, env, attested_actor, door=door)
+            if self._descriptor(tx, operation) is None:
+                raise StateRefused("not_catching_up", "the operation has no release descriptor")
+            return messages.insert_message(
+                tx, key=f"catch-up:{operation}:dan", kind="notice", sender=sender, to="role:primary",
+                body=body, ref=None, wake="now", delivery="steer", door=effective_door, now=float(self.clock()),
+                _mint=messages._CATCH_UP_MINT,
             )
 
     def insert_report(self, operation, ref, body, *, caller=None, env=None, attested_actor=False, door=None):
         operation = _operation(operation)
         with self.store.write("state") as tx:
             sender, effective_door = self._admit(tx, caller, env, attested_actor, door=door)
-            current = self.current(tx)
-            if (current is None or current["mode"] != "catching_up" or current["operation"] != operation
-                    or self._descriptor(tx, operation) is None):
-                raise StateRefused("not_catching_up", "the operation is not catching up with a descriptor")
+            if self._descriptor(tx, operation) is None:
+                raise StateRefused("not_catching_up", "the operation has no release descriptor")
             return messages.insert_message(
                 tx, key=f"catch-up:{operation}", kind="notice", sender=sender, to="role:primary",
                 body=body, ref=ref, wake="now", delivery="steer", door=effective_door, now=float(self.clock()),
@@ -259,9 +339,10 @@ class ManagerAway:
 
     @staticmethod
     def complete(tx, operation, *, now):
+        op = operation[:-4] if isinstance(operation, str) and operation.endswith(":dan") else operation
         current = ManagerAway.current(tx)
-        if current is not None and current["mode"] == "catching_up" and current["operation"] == operation:
-            return ManagerAway._control(tx, current, operation, "not_holding", None, "engine", now)
+        if current is not None and current["mode"] == "catching_up" and current["operation"] == op:
+            return ManagerAway._control(tx, current, op, "not_holding", None, "engine", now)
         return None
 
     @staticmethod

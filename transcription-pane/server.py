@@ -2833,7 +2833,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._release_after_send,
     #   slice_labels=opc-away,opc-app-surface,
     #   kind=ast,
-    #   comment=After committed ordinary Mail, evaluate the real stored row through the shared hold predicate and Room in the same transaction, then call the sole release act with the actual request door. Report post-fence and batch-pending facts without another batch; preserve the committed M-id and exact release/read error on failure.,
+    #   comment=After committed ordinary Mail, evaluate the real stored row through the shared hold predicate and Room in the same transaction, then call the sole release act with before=row['id'] (leaving Dan's return Send out of the batch so it follows his report or delivers immediately on an empty release) and the actual request door. Report post-fence and batch-pending facts without another batch; preserve the committed M-id and exact release/read error on failure.,
     # ]
     def _release_after_send(self, store, row, door):
         from engine.msg.away import ManagerAway
@@ -2854,8 +2854,8 @@ class Handler(BaseHTTPRequestHandler):
                         if current["through"] is not None and row["id"] > current["through"]
                         else "held_during_catch_up"), "operation": current["operation"],
                         "through": current["through"]}
-            control = ManagerAway(store).begin_catch_up(current["operation"], attested_actor=True, door=door,
-                env=getattr(self.server, "attestation_env", None))
+            control = ManagerAway(store).begin_catch_up(current["operation"], before=row["id"], attested_actor=True,
+                door=door, env=getattr(self.server, "attestation_env", None))
             answer = self._away_after_act(control)
             later = answer["status"].get("data") if answer["status"].get("ok") is True else None
             answer["disposition"] = ("after_release" if later and later["operation"] == current["operation"]

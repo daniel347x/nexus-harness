@@ -267,7 +267,7 @@ def test_release_fences_exact_due_population_and_preserves_future_wakes_and_late
     before = store.read("SELECT COUNT(*) FROM messages")[0][0]
     assert _release(store)["id"] == control["id"]
     assert store.read("SELECT COUNT(*) FROM messages")[0][0] == before
-    assert _owner(store).set_hold(OP2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})["id"] == control["id"]
+    assert _owner(store).set_hold(OP, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})["id"] == control["id"]
     assert not hasattr(_owner(store), "retry")
 
 
@@ -553,7 +553,7 @@ def test_retry_revision_and_room_projection_then_report_completes_latest_control
     owner = _owner(store, NOW + 10)
     room = Room.over(store)
     initial = room.manager_away()["data"]
-    for key in ("revision", "control_id", "control_sender", "control_created_at"):
+    for key in ("revision", "control_id", "control_sender", "control_created_at", "record"):
         assert initial[key] is None
     _hold(store)
     first = _insert(store, "retry-member-one")
@@ -574,13 +574,14 @@ def test_retry_revision_and_room_projection_then_report_completes_latest_control
         "away:3", "away", released["id"], "ses-primary", "role:primary", "waiting", "now", "steer",
     )
     assert json.loads(retried["body"]) == {
-        "v": 1, "revision": 3, "operation": OP, "mode": "catching_up", "away_since": 1000.0,
+        "v": 1, "revision": 3, "operation": OP, "mode": "catching_up", "away_since": 1000.0, "retry": OP,
     }
     after = room.manager_away()["data"]
-    revision_keys = {"revision", "control_id", "control_sender", "control_created_at"}
+    revision_keys = {"revision", "control_id", "control_sender", "control_created_at", "record"}
     assert {key: value for key, value in after.items() if key not in revision_keys} == {
         key: value for key, value in before.items() if key not in revision_keys
     }
+    assert after["record"] == {**before["record"], "revision": 3}
     with store.read_snapshot() as snap:
         from engine.room import _SnapshotTx
         assert room.manager_away(tx=_SnapshotTx(snap))["data"] == after
@@ -610,7 +611,9 @@ def test_retry_revision_and_room_projection_then_report_completes_latest_control
     assert [row["passed_seq"] for row in rows] == [2, 3, 4]
     final = room.manager_away()["data"]
     assert (final["mode"], final["revision"], final["control_sender"],
-            final["control_created_at"], final["away_since"]) == ("not_holding", 4, "engine", NOW + 20, None)
+            final["control_created_at"], final["away_since"], final["record"]) == (
+        "not_holding", 4, "engine", NOW + 20, None, None,
+    )
     assert _row(store, final["control_id"])["supersedes"] == retried["id"]
     assert _row(store, descriptor["id"]) == descriptor
     assert not hasattr(owner, "retry")
@@ -657,7 +660,7 @@ def test_retry_admission_operation_descriptor_and_unit_authority(store, monkeypa
         assert [dict(row) for row in store.read("SELECT * FROM messages ORDER BY id")] == before
 
     refused(OP2, 2, "no_authority", caller="ses-sender", env={"OPENCODE_SESSION_ID": "ses-sender"})
-    refused(OP2, 2, "operation_mismatch", caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+    refused(OP2, 2, "not_catching_up", caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
     config = tmp_path / "retry-ownership.toml"
     config.write_text(identity.DEFAULT_OWNERSHIP_CONFIG.read_text() + """
 [[non_session_actors]]
@@ -919,3 +922,436 @@ def test_is_held_now_guards_non_waiting_away_and_superseded_carry(store):
         assert ManagerAway.is_held_now(tx, _row(store, carried_alias["id"]), now=NOW) is False
         assert Room.over(store, clock=lambda: NOW).manager_away(tx=tx)["data"]["held_count"] == 1
     assert Room.over(store, clock=lambda: NOW).manager_away()["data"]["held_count"] == 1
+
+
+# ------------------------------------------------------------------------------------ rev 13 tests
+
+
+def _dan_report(store, operation=OP, body="Dan's Simple English report."):
+    return _owner(store, NOW).insert_dan_report(
+        operation, body, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"},
+    )
+
+
+def test_dan_report_passes_alone_and_ends_the_hold(store, tmp_path):
+    from engine.msg.away import ManagerAway
+
+    _hold(store)
+    m_seat = _insert(store, "rev13-seat-member", to="role:primary")
+    m_exact = _insert(store, "rev13-exact-member", to="ses-primary")
+    _release(store)
+    arr_seat = _insert(store, "rev13-arrival-seat", to="role:primary")
+    arr_exact = _insert(store, "rev13-arrival-exact", to="ses-primary")
+
+    dan_msg, created = _dan_report(store, OP, "Nothing needs you right now.")
+    assert created is True
+    assert dan_msg["key"] == f"catch-up:{OP}:dan"
+    assert dan_msg["kind"] == "notice" and dan_msg["ref"] is None
+    assert _claim(store, dan_msg["id"])[0]
+    assert _claim(store, arr_seat["id"])[1] == "manager_away"
+    assert _claim(store, arr_exact["id"])[1] == "manager_away"
+
+    assert _pass(store, dan_msg["id"], tmp_path)["outcome"] == "passed"
+    dan_passed = _row(store, dan_msg["id"])
+    status = Room.over(store).manager_away()["data"]
+    assert status["mode"] == "not_holding"
+    assert status["record"] is not None
+    assert status["record"]["operation"] == OP
+    assert status["record"]["dan_report"] == {"id": dan_msg["id"], "state": "passed"}
+
+    for mid in (m_seat["id"], m_exact["id"]):
+        row = _row(store, mid)
+        assert row["state"] == "waiting"
+        with store.write("state") as tx:
+            assert ManagerAway.delivery_hold(tx, row) == "batch_alias_pending"
+
+    # Arrivals are admitted even though the older members still wait.
+    assert _claim(store, arr_seat["id"])[0]
+    assert _claim(store, arr_exact["id"])[0]
+    assert _pass(store, arr_seat["id"], tmp_path)["outcome"] == "passed"
+    assert _pass(store, arr_exact["id"], tmp_path)["outcome"] == "passed"
+
+    reply = _insert(store, "rev13-dan-reply", to="role:primary", body="Thanks, look at X.")
+    assert _claim(store, reply["id"])[0]
+    assert _pass(store, reply["id"], tmp_path)["outcome"] == "passed"
+    reply_seq = _row(store, reply["id"])["passed_seq"]
+
+    # Covering Dan's report or his reply covers neither waiting member.
+    with store.write("state") as tx:
+        for seq in (dan_passed["passed_seq"], reply_seq):
+            tx.execute("UPDATE sessions SET covered_seq=?, stop_kind='done' WHERE id='ses-primary'", (seq,))
+            assert not messages.evaluate_wake(tx, {"kind": "ring", "wake": f"covered:{m_seat['id']}"}, now=NOW)[0]
+            assert not messages.evaluate_wake(tx, {"kind": "ring", "wake": f"covered:{m_exact['id']}"}, now=NOW)[0]
+
+    # Now the record's message passes: members in descriptor order, record last, all sequences > reply_seq.
+    rec_msg = _report(store, OP)
+    assert _pass(store, rec_msg["id"], tmp_path)["outcome"] == "passed"
+    s1, s2, sr = (_row(store, mid)["passed_seq"] for mid in (m_seat["id"], m_exact["id"], rec_msg["id"]))
+    assert reply_seq < s1 < s2 < sr
+    assert Room.over(store).manager_away()["data"]["record"] is None
+
+    # Covering the record covers both members.
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET covered_seq=?, stop_kind='done' WHERE id='ses-primary'", (sr,))
+        assert messages.evaluate_wake(tx, {"kind": "ring", "wake": f"covered:{m_seat['id']}"}, now=NOW)[0]
+        assert messages.evaluate_wake(tx, {"kind": "ring", "wake": f"covered:{m_exact['id']}"}, now=NOW)[0]
+
+
+def test_held_row_never_blocks_and_open_rows_keep_their_order(store, tmp_path):
+    _hold(store)
+    _insert(store, "fifo-member")
+    _release(store)
+    dan_msg, _ = _dan_report(store, OP)
+    assert _pass(store, dan_msg["id"], tmp_path)["outcome"] == "passed"
+
+    first_open = _insert(store, "fifo-open-1")
+    second_open = _insert(store, "fifo-open-2")
+    assert _claim(store, first_open["id"])[0]
+    assert _claim(store, second_open["id"])[1] == "not_oldest_due"
+    assert _pass(store, first_open["id"], tmp_path)["outcome"] == "passed"
+    assert _claim(store, second_open["id"])[0]
+
+    # Emergency and catch-up rows still bypass during a hold; other recipients keep strict FIFO.
+    _hold(store, OP2)
+    held_new = _insert(store, "fifo-held-op2")
+    assert _claim(store, held_new["id"])[1] == "manager_away"
+    emg, _ = Mail(store, clock=lambda: NOW).send(
+        kind="notice", key="fifo-emg", to="role:primary", body="Emergency",
+        emergency=True, env={"OPENCODE_SESSION_ID": "ses-sender"},
+    )
+    rec = _report(store, OP)
+    assert _claim(store, emg["id"])[0]
+    assert _claim(store, rec["id"])[1] == "not_oldest_due"
+    assert _pass(store, emg["id"], tmp_path)["outcome"] == "passed"
+    assert _claim(store, rec["id"])[0]
+
+    other1 = _insert(store, "other-fifo-1", to="ses-sender")
+    other2 = _insert(store, "other-fifo-2", to="ses-sender")
+    assert _claim(store, other1["id"])[0]
+    assert _claim(store, other2["id"])[1] == "not_oldest_due"
+
+
+def test_dan_report_is_one_row_per_release(store, tmp_path):
+    _hold(store)
+    _insert(store, "one-row-member")
+    _release(store)
+    first, c1 = _dan_report(store, OP, "Original Dan body")
+    assert c1 is True
+    second, c2 = _dan_report(store, OP, "Changed Dan body")
+    assert c2 is False and second["id"] == first["id"] and second["body"] == "Original Dan body"
+    _owner(store, NOW + 5).retry_catch_up(OP, 2, caller="ses-primary", env={"OPENCODE_SESSION_ID": "ses-primary"})
+    third, c3 = _dan_report(store, OP, "Post-retry Dan body")
+    assert c3 is False and third["id"] == first["id"] and third["body"] == "Original Dan body"
+    assert _pass(store, first["id"], tmp_path)["outcome"] == "passed"
+    fourth, c4 = _dan_report(store, OP, "Post-pass Dan body")
+    assert c4 is False and fourth["id"] == first["id"] and fourth["body"] == "Original Dan body"
+
+
+def test_hold_works_while_a_release_is_pending(store, tmp_path):
+    owner = _owner(store, NOW)
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+    _hold(store, OP)
+    m1 = _insert(store, "hold-pending-m1")
+    rel1 = _release(store, OP)
+    assert rel1["mode"] == "catching_up"
+
+    # Repeating the current operation writes nothing in catching_up.
+    count = store.read("SELECT COUNT(*) FROM messages")[0][0]
+    assert owner.set_hold(OP, caller="ses-primary", env=env)["id"] == rel1["id"]
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == count
+
+    # A new operation starts a new hold even while OP is catching_up.
+    hold2 = owner.set_hold(OP2, caller="ses-primary", env=env)
+    assert hold2["mode"] == "holding" and hold2["operation"] == OP2 and hold2["revision"] == rel1["revision"] + 1
+
+    # Both messages of OP still pass, OP's member settles with the record, and OP2 stays holding.
+    dan1, _ = _dan_report(store, OP)
+    assert _pass(store, dan1["id"], tmp_path)["outcome"] == "passed"
+    assert Room.over(store).manager_away()["data"]["mode"] == "holding"
+    assert Room.over(store).manager_away()["data"]["operation"] == OP2
+    rec1 = _report(store, OP)
+    assert _pass(store, rec1["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, m1["id"])["state"] == "passed"
+    assert Room.over(store).manager_away()["data"]["mode"] == "holding"
+    assert Room.over(store).manager_away()["data"]["operation"] == OP2
+
+    # Repeating OP2 while holding or after it ends (not_holding) writes nothing.
+    count = store.read("SELECT COUNT(*) FROM messages")[0][0]
+    assert owner.set_hold(OP2, caller="ses-primary", env=env)["id"] == hold2["id"]
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == count
+    rel2 = _release(store, OP2)
+    assert rel2["mode"] == "not_holding"
+    count = store.read("SELECT COUNT(*) FROM messages")[0][0]
+    assert owner.set_hold(OP2, caller="ses-primary", env=env)["id"] == rel2["id"]
+    assert store.read("SELECT COUNT(*) FROM messages")[0][0] == count
+
+    # Hold in not_holding while an earlier release is pending starts a new hold.
+    op3 = "33333333-3333-4333-8333-333333333333"
+    op4 = "44444444-4444-4444-8444-444444444444"
+    owner.set_hold(op3, caller="ses-primary", env=env)
+    _insert(store, "hold-pending-m3")
+    _release(store, op3)
+    dan3, _ = _dan_report(store, op3)
+    assert _pass(store, dan3["id"], tmp_path)["outcome"] == "passed"
+    assert Room.over(store).manager_away()["data"]["mode"] == "not_holding"
+    hold4 = owner.set_hold(op4, caller="ses-primary", env=env)
+    assert hold4["mode"] == "holding" and hold4["operation"] == op4
+
+
+def test_second_release_keeps_the_batches_apart(store, tmp_path):
+    owner = _owner(store, NOW)
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+
+    # Order A: settle batch 2 first, then batch 1.
+    _hold(store, OP)
+    m1 = _insert(store, "batch1-m1")
+    _release(store, OP)
+    owner.set_hold(OP2, caller="ses-primary", env=env)
+    m2 = _insert(store, "batch2-m2")
+    _release(store, OP2)
+
+    b1 = Room.over(store).manager_away_batch(OP)["data"]["descriptor"]["members"]
+    b2 = Room.over(store).manager_away_batch(OP2)["data"]["descriptor"]["members"]
+    assert b1 == [m1["id"]] and b2 == [m2["id"]]
+
+    rec2 = _report(store, OP2)
+    assert _pass(store, rec2["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, m2["id"])["state"] == "passed"
+    assert _row(store, m1["id"])["state"] == "waiting"
+
+    rec1 = _report(store, OP)
+    assert _pass(store, rec1["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, m1["id"])["state"] == "passed"
+
+    # Order B: settle older batch first, then newer batch.
+    op3 = "33333333-3333-4333-8333-333333333333"
+    op4 = "44444444-4444-4444-8444-444444444444"
+    owner.set_hold(op3, caller="ses-primary", env=env)
+    m3 = _insert(store, "batch3-m3")
+    _release(store, op3)
+    owner.set_hold(op4, caller="ses-primary", env=env)
+    m4 = _insert(store, "batch4-m4")
+    _release(store, op4)
+
+    rec3 = _report(store, op3)
+    assert _pass(store, rec3["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, m3["id"])["state"] == "passed"
+    assert _row(store, m4["id"])["state"] == "waiting"
+    rec4 = _report(store, op4)
+    assert _pass(store, rec4["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, m4["id"])["state"] == "passed"
+
+
+def test_pending_record_reads_two_stored_rows(store, tmp_path):
+    from engine.msg.away import ManagerAway
+
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+    with store.read_snapshot() as snap:
+        from engine.room import _SnapshotTx
+        assert ManagerAway.pending_record(_SnapshotTx(snap)) is None
+
+    # Empty release leaves nothing pending.
+    _hold(store, OP)
+    _release(store, OP)
+    with store.write("state") as tx:
+        assert ManagerAway.pending_record(tx) is None
+
+    # First pending release OP2 at rev 4 (away_since=1000, control_created_at=NOW).
+    _owner(store, 1000.0).set_hold(OP2, caller="ses-primary", env=env)
+    m1 = _insert(store, "pend-m1")
+    rel1 = _owner(store, NOW).begin_catch_up(OP2, caller="ses-primary", env=env)
+    with store.write("state") as tx:
+        p = ManagerAway.pending_record(tx)
+        assert p == {
+            "operation": OP2, "revision": rel1["revision"], "through": m1["id"],
+            "member_count": 1, "away_since": 1000.0, "control_created_at": NOW, "dan_report": None,
+        }
+
+    # End-of-hold control (Dan's report passes) changes no revision, updates dan_report.
+    dan1, _ = _dan_report(store, OP2)
+    assert _pass(store, dan1["id"], tmp_path)["outcome"] == "passed"
+    with store.write("state") as tx:
+        p = ManagerAway.pending_record(tx)
+        assert p["operation"] == OP2 and p["revision"] == rel1["revision"]
+        assert p["dan_report"] == {"id": dan1["id"], "state": "passed"}
+
+    # Second pending release OP3: newest Release wins by default; explicit operation still selects OP2.
+    op3 = "33333333-3333-4333-8333-333333333333"
+    _owner(store, 2100.0).set_hold(op3, caller="ses-primary", env=env)
+    _insert(store, "pend-m2")
+    rel2 = _owner(store, 2200.0).begin_catch_up(op3, caller="ses-primary", env=env)
+    with store.write("state") as tx:
+        assert ManagerAway.pending_record(tx)["operation"] == op3
+        assert ManagerAway.pending_record(tx)["revision"] == rel2["revision"]
+        assert ManagerAway.pending_record(tx, operation=OP2)["revision"] == rel1["revision"]
+
+    # Retry on OP2 advances only OP2's revision so OP2 now leads; away_since/control_created_at stay from rel1.
+    retry_op2 = _owner(store, 2300.0).retry_catch_up(OP2, rel2["revision"], caller="ses-primary", env=env)
+    with store.write("state") as tx:
+        top = ManagerAway.pending_record(tx)
+        assert top["operation"] == OP2 and top["revision"] == retry_op2["revision"]
+        assert top["away_since"] == 1000.0 and top["control_created_at"] == NOW
+        assert ManagerAway.pending_record(tx, operation=op3)["revision"] == rel2["revision"]
+
+    # Rev 12 style retry row (no retry key, mode='catching_up', operation=op3) advances op3's revision.
+    with store.write("state") as tx:
+        cur = ManagerAway.current(tx)
+        old_style = ManagerAway._control(tx, cur, op3, "catching_up", 2100.0, "ses-primary", 2400.0)
+        assert "retry" not in json.loads(old_style["body"])
+        assert ManagerAway.pending_record(tx)["operation"] == op3
+        assert ManagerAway.pending_record(tx)["revision"] == old_style["revision"]
+        assert ManagerAway.pending_record(tx, operation=op3)["control_created_at"] == 2200.0
+
+    # Once catch-up:<op> exists in any Mail state, that release is no longer pending.
+    rec_op3 = _report(store, op3)
+    for st in ("waiting", "passing", "passed", "not known", "returned"):
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET state=? WHERE id=?", (st, rec_op3["id"]))
+            assert ManagerAway.pending_record(tx, operation=op3) is None
+            assert ManagerAway.pending_record(tx)["operation"] == OP2
+    _report(store, OP2)
+    with store.write("state") as tx:
+        assert ManagerAway.pending_record(tx) is None
+
+
+def test_retry_names_its_release_and_changes_no_mode(store, tmp_path):
+    from engine.msg.away import ManagerAway
+
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+    owner = _owner(store, NOW + 10)
+    _hold(store, OP)
+    _insert(store, "retry-modes-m1")
+    rel1 = _release(store, OP)
+
+    # 1. Retry in catching_up.
+    r1 = owner.retry_catch_up(OP, rel1["revision"], caller="ses-primary", env=env)
+    assert json.loads(r1["body"]) == {
+        "v": 1, "revision": 3, "operation": OP, "mode": "catching_up", "away_since": 1000.0, "retry": OP,
+    }
+
+    # 2. Retry in not_holding (after Dan's report ended the hold).
+    dan1, _ = _dan_report(store, OP)
+    assert _pass(store, dan1["id"], tmp_path)["outcome"] == "passed"
+    cur_nh = Room.over(store).manager_away()["data"]
+    assert cur_nh["mode"] == "not_holding"
+    r2 = owner.retry_catch_up(OP, cur_nh["revision"], caller="ses-primary", env=env)
+    assert json.loads(r2["body"]) == {
+        "v": 1, "revision": cur_nh["revision"] + 1, "operation": OP,
+        "mode": "not_holding", "away_since": None, "retry": OP,
+    }
+
+    # 3. Retry OP while holding OP2.
+    h2 = _owner(store, 2500.0).set_hold(OP2, caller="ses-primary", env=env)
+    r3 = owner.retry_catch_up(OP, h2["revision"], caller="ses-primary", env=env)
+    assert json.loads(r3["body"]) == {
+        "v": 1, "revision": h2["revision"] + 1, "operation": OP2,
+        "mode": "holding", "away_since": 2500.0, "retry": OP,
+    }
+    assert Room.over(store).manager_away()["data"]["mode"] == "holding"
+    assert Room.over(store).manager_away()["data"]["operation"] == OP2
+
+    # 4. Retry OP while catching_up on OP2; only OP's pending revision advances.
+    _insert(store, "retry-modes-m2")
+    rel2 = _owner(store, 2600.0).begin_catch_up(OP2, caller="ses-primary", env=env)
+    r4 = owner.retry_catch_up(OP, rel2["revision"], caller="ses-primary", env=env)
+    assert json.loads(r4["body"]) == {
+        "v": 1, "revision": rel2["revision"] + 1, "operation": OP2,
+        "mode": "catching_up", "away_since": 2500.0, "retry": OP,
+    }
+    with store.write("state") as tx:
+        assert ManagerAway.pending_record(tx, operation=OP)["revision"] == r4["revision"]
+        assert ManagerAway.pending_record(tx, operation=OP2)["revision"] == rel2["revision"]
+
+    # Refusals: stale rev -> away_moved; unknown op -> not_catching_up; report present -> report_already_exists.
+    with pytest.raises(StateRefused) as caught:
+        owner.retry_catch_up(OP, rel2["revision"], caller="ses-primary", env=env)
+    assert caught.value.code == "away_moved"
+    with pytest.raises(StateRefused) as caught:
+        owner.retry_catch_up("99999999-9999-4999-8999-999999999999", r4["revision"], caller="ses-primary", env=env)
+    assert caught.value.code == "not_catching_up"
+    _report(store, OP)
+    with pytest.raises(StateRefused) as caught:
+        owner.retry_catch_up(OP, r4["revision"], caller="ses-primary", env=env)
+    assert caught.value.code == "report_already_exists"
+
+
+def test_neither_message_can_be_dropped_while_a_member_waits(store, tmp_path):
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+    _hold(store, OP)
+    member = _insert(store, "drop-guard-member")
+    _release(store, OP)
+    dan_msg, _ = _dan_report(store, OP)
+
+    # 1. Dan's message not known before passing (mode catching_up): drop refused, resend works.
+    with store.write("state") as tx:
+        tx.execute("UPDATE messages SET state='not known', passed_to='ses-primary' WHERE id=?", (dan_msg["id"],))
+        with pytest.raises(StateRefused) as caught:
+            messages.resolve_not_known(tx, id=dan_msg["id"], action="drop", caller="ses-primary", env=env, now=NOW)
+        assert caught.value.code == "catch_up_report_pending"
+        assert messages.resolve_not_known(tx, id=dan_msg["id"], action="resend", caller="ses-primary", env=env, now=NOW)["state"] == "waiting"
+
+    # 2. Record message not known BEFORE Dan's report passes: drop refused.
+    rec_msg = _report(store, OP)
+    with store.write("state") as tx:
+        tx.execute("UPDATE messages SET state='not known', passed_to='ses-primary' WHERE id=?", (rec_msg["id"],))
+        with pytest.raises(StateRefused) as caught:
+            messages.resolve_not_known(tx, id=rec_msg["id"], action="drop", caller="ses-primary", env=env, now=NOW)
+        assert caught.value.code == "catch_up_report_pending"
+        messages.resolve_not_known(tx, id=rec_msg["id"], action="resend", caller="ses-primary", env=env, now=NOW)
+
+    # 3. Dan's report passes -> mode is now not_holding, member STILL waits. Record drop MUST still refuse!
+    assert _pass(store, dan_msg["id"], tmp_path)["outcome"] == "passed"
+    assert Room.over(store).manager_away()["data"]["mode"] == "not_holding"
+    with store.write("state") as tx:
+        tx.execute("UPDATE messages SET state='not known', passed_to='ses-primary' WHERE id=?", (rec_msg["id"],))
+        with pytest.raises(StateRefused) as caught:
+            messages.resolve_not_known(tx, id=rec_msg["id"], action="drop", caller="ses-primary", env=env, now=NOW)
+        assert caught.value.code == "catch_up_report_pending"
+        assert messages.resolve_not_known(tx, id=rec_msg["id"], action="resend", caller="ses-primary", env=env, now=NOW)["state"] == "waiting"
+
+    # 4. Handover: rec_msg passed to outgoing holder while member still waits, carried copy is not known -> drop refused, resend works.
+    with store.write("state") as tx:
+        tx.execute("UPDATE sessions SET holds_seat=0 WHERE id='ses-primary'")
+        tx.execute("UPDATE messages SET state='passed', passed_to='ses-primary', passed_seq=99 WHERE id=?", (rec_msg["id"],))
+    env_new = _session(store, "ses-new", primary=True)
+    with store.write("state") as tx:
+        carried_rec, _ = messages.carry(tx, rec_msg["id"], now=NOW)
+        tx.execute("UPDATE messages SET state='not known', passed_to='ses-new' WHERE id=?", (carried_rec["id"],))
+        with pytest.raises(StateRefused) as caught:
+            messages.resolve_not_known(tx, id=carried_rec["id"], action="drop", caller="ses-new", env=env_new, now=NOW)
+        assert caught.value.code == "catch_up_report_pending"
+        assert messages.resolve_not_known(tx, id=carried_rec["id"], action="resend", caller="ses-new", env=env_new, now=NOW)["state"] == "waiting"
+
+    # 5. Once the batch settles, a later carried copy can be dropped as before.
+    assert _pass(store, carried_rec["id"], tmp_path)["outcome"] == "passed"
+    assert _row(store, member["id"])["state"] == "passed"
+    with store.write("state") as tx:
+        carried_again, _ = messages.carry(tx, carried_rec["id"], now=NOW)
+        tx.execute("UPDATE messages SET state='not known', passed_to='ses-new' WHERE id=?", (carried_again["id"],))
+        dropped = messages.resolve_not_known(tx, id=carried_again["id"], action="drop", caller="ses-new", env=env_new, now=NOW)
+        assert dropped["state"] == "returned" and dropped["returned_why"] == "dropped"
+
+
+def test_release_before_a_message_leaves_it_out(store, tmp_path):
+    env = {"OPENCODE_SESSION_ID": "ses-primary"}
+    _hold(store, OP)
+    held_member = _insert(store, "before-member")
+    dan_send = _insert(store, "before-dan-send")
+    rel = _owner(store, NOW).begin_catch_up(OP, before=dan_send["id"], caller="ses-primary", env=env)
+    assert rel["mode"] == "catching_up"
+    batch = Room.over(store).manager_away_batch(OP)["data"]
+    assert batch["descriptor"]["through"] == dan_send["id"] - 1
+    assert batch["descriptor"]["members"] == [held_member["id"]]
+    assert dan_send["id"] not in batch["descriptor"]["members"]
+    # Dan's Send passes once Dan's report ends the hold.
+    dan_rep, _ = _dan_report(store, OP)
+    assert _pass(store, dan_rep["id"], tmp_path)["outcome"] == "passed"
+    assert _pass(store, dan_send["id"], tmp_path)["outcome"] == "passed"
+
+    # With nothing else held before Dan's Send, the release is empty and his Send is claimable at once.
+    _owner(store, NOW).set_hold(OP2, caller="ses-primary", env=env)
+    dan_only = _insert(store, "before-dan-only")
+    rel2 = _owner(store, NOW).begin_catch_up(OP2, before=dan_only["id"], caller="ses-primary", env=env)
+    assert rel2["mode"] == "not_holding"
+    assert store.read("SELECT id FROM messages WHERE key=?", (f"away-batch:{OP2}",)) == []
+    assert _claim(store, dan_only["id"])[0]

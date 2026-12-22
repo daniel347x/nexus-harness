@@ -40,7 +40,7 @@ flowchart TB
 
     U42 --> IW & STND
     KPR --> PASS
-    KPR --> CU["oc_away.reconcile_catch_up outside SQLite<br/>reportless catching_up + loaded unit<br/>inactive starts; failed starts only on exact current-revision M1 not_found<br/>active / auto-restart / present M1 / unreadable facts never start"]
+    KPR --> CU["oc_away.reconcile_catch_up outside SQLite<br/>pending release + loaded unit<br/>inactive starts; failed starts only on exact current-revision M1 not_found<br/>active / auto-restart / present M1 / unreadable facts never start"]
     CU --> UNIT["oc-catch-up.service · oneshot · no timer<br/>TimeoutStartSec=3600<br/>Restart=on-failure · RestartSec=300<br/>RestartPreventExitStatus=2"]
     KPR -- "ExecStopPost" --> STOP
     KPR -- "OnFailure" --> ALERT

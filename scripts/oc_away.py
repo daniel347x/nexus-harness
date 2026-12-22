@@ -147,7 +147,7 @@ def _writer_inputs(room: Room, operation: str | None, *, diagnostics: bool = Tru
 #   id=oc-away@status,
 #   slice_labels=opc-away,opc-room-api,
 #   kind=ast,
-#   comment=App and CLI share Room's unchanged away facts plus separately labelled systemd, report and writer-input diagnostics. Page only the declared job sender and parse one revision-scoped grammar; public per-input readers run after snapshots close. Diagnostic failures never invent a mode or an absent writer.,
+#   comment=App and CLI share Room's unchanged away facts (including pending record) plus separately labelled systemd, report and writer-input diagnostics for the pending release (or current operation when none is pending). Page only the declared job sender and parse one revision-scoped grammar; public per-input readers run after snapshots close. Diagnostic failures never invent a mode or an absent writer.,
 # ]
 def status(room: Room, *, unit_reader: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
     base = room.manager_away()
@@ -155,7 +155,8 @@ def status(room: Room, *, unit_reader: Callable[[], dict[str, Any]] | None = Non
         return base
     current = base["data"]
     unit = (unit_reader or _unit_read)()
-    writers = _writer_inputs(room, current["operation"])
+    pending = current.get("record")
+    writers = _writer_inputs(room, pending["operation"] if pending is not None else current["operation"])
     report = room.message(current["report"]["id"]) if current["report"] is not None else None
     return {**base, "data": {**current, "unit": unit, "writers": writers, "report_message": report}}
 
@@ -164,7 +165,7 @@ def status(room: Room, *, unit_reader: Callable[[], dict[str, Any]] | None = Non
 #   id=oc-away@retry,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=App and primary CLI delegate genuine expected-revision Retry and the explicit actual request door to ManagerAway.retry_catch_up, never a private retry or door owner. Preserve its accepted control separately from the later status reading, so a diagnostic failure cannot disguise a committed revision.,
+#   comment=App and primary CLI delegate genuine expected-revision Retry for a pending release (in any mode) and the explicit actual request door to ManagerAway.retry_catch_up, never a private retry or door owner. Preserve its accepted control separately from the later status reading, so a diagnostic failure cannot disguise a committed revision.,
 # ]
 def retry(
     store: Store, *, operation: str, expected_revision: int | None = None,
@@ -185,7 +186,7 @@ def retry(
 #   id=oc-away@reconcile_catch_up,
 #   slice_labels=opc-away,opc-engine,
 #   kind=ast,
-#   comment=Keeper's bounded reconciliation: current control, exact keyed report, actual loaded unit and only on stable failure the exact revision-scoped chunk-0 M1. Inactive starts; failed starts only on exact not_found. Present keys in every Mail state and active/auto-restart suppress starts. No history scan, clock, counter or native turn read.,
+#   comment=Keeper's bounded reconciliation: reads ManagerAway.pending_record (any mode, newest Release or Retry first), actual loaded unit, and only on stable failure the exact pending-revision chunk-0 M1. Inactive starts; failed starts only on exact not_found; nothing pending returns action none without unit calls. Present keys in every Mail state and active/auto-restart suppress starts. No history scan, clock, counter or native turn read.,
 # ]
 def reconcile_catch_up(
     store: Store, *, room: Room | None = None,
@@ -194,15 +195,10 @@ def reconcile_catch_up(
 ) -> dict[str, Any]:
     room = Room.over(store) if room is None else room
     with store.read_snapshot() as snap:
-        current = ManagerAway.current(_ReadOnlyTxView(snap))
-    if current is None or current["mode"] != "catching_up":
+        pending = ManagerAway.pending_record(_ReadOnlyTxView(snap))
+    if pending is None:
         return {"ok": True, "action": "none"}
-    operation, revision = current["operation"], current["revision"]
-    report = room.message_by_key(f"catch-up:{operation}")
-    if report["ok"]:
-        return {"ok": True, "action": "mail", "report": report}
-    if report.get("code") != "not_found":
-        return {"ok": False, "action": "unavailable", "report": report}
+    operation, revision = pending["operation"], pending["revision"]
     unit = (unit_reader or _unit_read)()
     result = {"ok": bool(unit.get("ok")), "action": "none", "unit": unit,
               "operation": operation, "revision": revision}
@@ -512,12 +508,14 @@ class _ProductionExit(Exception):
 
 
 def _production_current(room: Room, operation: str) -> dict[str, Any]:
-    current = _data(room.manager_away())
-    if current["operation"] != operation or current["mode"] != "catching_up":
-        raise _ProductionExit(0, "current control no longer requires this operation")
-    if current["report"] is not None:
-        raise _ProductionExit(0, "report exists; Mail owns delivery", report=current["report"])
-    return current
+    with room.store.read_snapshot() as snap:
+        pending = ManagerAway.pending_record(_ReadOnlyTxView(snap), operation=operation)
+    if pending is None:
+        report = room.message_by_key(f"catch-up:{operation}")
+        if report["ok"]:
+            raise _ProductionExit(0, "report exists; Mail owns delivery", report=report["data"])
+        raise _ProductionExit(0, "no report production required")
+    return pending
 
 
 # @beacon[
@@ -658,7 +656,6 @@ def _capture_report(text: str, operation: str, parent_handle: str) -> str:
 def _report_message(
     *,
     dan_report: str | None,
-    report_handle: str,
     member_count: int,
     arrived_since_release: int,
     missing_reason: str | None = None,
@@ -667,32 +664,31 @@ def _report_message(
         head = dan_report
         sep = "\n---\n\n" if head.endswith("\n") else "\n\n---\n\n"
     else:
-        head = "Dan, your own report is missing this time. The full record below is complete."
+        head = "Dan, your own report is missing this time."
         sep = "\n\n---\n\n"
-    tail_parts: list[str] = []
-    if arrived_since_release > 0:
-        if arrived_since_release == 1:
-            tail_parts.append("1 more message came in while this was being written. It comes next.")
-        else:
-            tail_parts.append(
-                f"{arrived_since_release} more messages came in while this was being written. They come next."
-            )
-    footer = (
-        f"Full record for the Manager: {report_handle}. It holds all {member_count} held messages word for word. "
-        "Manager: read it before you act, answer each ask by its own M-number, and keep the final judgment. "
-        "Covering this message covers them all."
+    follow_line = "The full record is still being written and will follow by itself."
+    if arrived_since_release == 1:
+        follow_line += " 1 more message came in meanwhile and comes next."
+    elif arrived_since_release > 1:
+        follow_line += f" {arrived_since_release} more messages came in meanwhile and come next."
+    manager_line = (
+        f"Manager: the held messages ({member_count}) come with the full record, under their own M-numbers. "
+        "Answer and cover them then."
     )
     if dan_report is None and missing_reason:
-        footer = f"{footer} Dan's report was missing: {missing_reason}"
-    tail_parts.append(footer)
-    return head + sep + "\n\n".join(tail_parts)
+        manager_line += f" Dan's report is missing because: {missing_reason}"
+    return head + sep + follow_line + "\n\n" + manager_line
+
+
+def _record_message(*, report_handle: str, member_count: int) -> str:
+    return f"Full record of the held messages ({member_count}): {report_handle}"
 
 
 # @beacon[
 #   id=oc-away@run,
 #   slice_labels=opc-away,opc-mail,
 #   kind=ast,
-#   comment=Attested on-demand producer rebuilds canonical Room packets with reading_pages marked not_recorded (zero Workflowy reading-page calls), launches or recovers every revision-scoped record writer in part order (starting Dan's Simple English report writer right after chunk-0 M1) before waiting for each part's digest in part order and then Dan's report (Dan's half failing never blocks the record), resolves the current role:primary holder's declared Room socket after the pre-capture stable rebuild, verifies complete record readback under that socket, rebuilds the stable packet again, builds the message carrying Dan's report (or missing-half line with reason), later-arrival count and one link to the record, then calls ManagerAway.insert_report only. Exit 1 is systemd-owned transient retry; missing/unusable report parent (report_parent_unavailable), structured capture errors (report_capture_not_acknowledged, incl. frozen_target/upstream_outcome_unknown) and other post-M1 terminal PARTIALs exit 2 for explicit Retry; only report existence or no longer required production exits 0.,
+#   comment=Attested on-demand producer reads ManagerAway.pending_record (any mode, newest Release or Retry first), rebuilds canonical Room packets with reading_pages marked not_recorded (zero Workflowy reading-page calls), checks catch-up:<op>:dan (skipping Dan's half once sent), starts Dan's writer first then every record part writer in part order (keeping any record start refusal until Dan's half settles), settles Dan's half first and sends catch-up:<op>:dan via ManagerAway.insert_dan_report before waiting on any record part (Dan's half failing never blocks the record), then waits on each record part in order, resolves the current role:primary holder's declared Room socket after the pre-capture stable rebuild, verifies complete record readback under that socket, rebuilds the stable packet again, and inserts the one-line record message via ManagerAway.insert_report. Exit 1 is systemd-owned transient retry; missing/unusable report parent (report_parent_unavailable), structured capture errors (report_capture_not_acknowledged, incl. frozen_target/upstream_outcome_unknown) and other post-M1 terminal PARTIALs exit 2 for explicit Retry; only report existence or nothing pending exits 0.,
 # ]
 def run(
     store: Store, *, env: Mapping[str, Any] | None = None,
@@ -707,10 +703,12 @@ def run(
         kind, unit = identity.attested_unit(environ=env)
         if f"{kind}:{unit}" != ACTOR:
             raise StateRefused("no_authority", "catch-up production requires job:oc-catch-up")
-        current = _data(room.manager_away())
-        if current["mode"] != "catching_up" or current["report"] is not None:
+        with store.read_snapshot() as snap:
+            pending = ManagerAway.pending_record(_ReadOnlyTxView(snap))
+        if pending is None:
+            current = _data(room.manager_away())
             return {"ok": True, "code": 0, "reason": "no report production required", "status": current}
-        operation, revision = current["operation"], current["revision"]
+        operation, revision = pending["operation"], pending["revision"]
         packet, _ = build_packet(room, operation)
         raw_packet = canonical(packet)
         chunks = partition_packet(packet)
@@ -718,7 +716,7 @@ def run(
         folder = root / str(revision)
         _write_transport(folder / "packet.json", raw_packet)
         live = (live_input or _live_packet)(room, env)
-        bypass = _bypass_manifest(room, current)
+        bypass = _bypass_manifest(room, pending)
         _write_transport(folder / "live.json", canonical({"live": live, "bypass": bypass}))
 
         dan_dir = folder / "dan"
@@ -727,8 +725,69 @@ def run(
         dan_m1: dict[str, Any] | None = None
         dan_body: str | None = None
         dan_state: dict[str, Any] | None = None
+        dan_msg: dict[str, Any] | None = None
+
+        existing_dan = room.message_by_key(f"catch-up:{operation}:dan")
+        if existing_dan["ok"]:
+            dan_needed = False
+            dan_msg = existing_dan["data"]
+            dan_state = {"ok": True, "already_sent": True, "message_id": dan_msg["id"], "state": dan_msg["state"]}
+        elif existing_dan.get("code") != "not_found":
+            _data(existing_dan)
+            dan_needed = False
+        else:
+            dan_needed = True
+            _production_current(room, operation)
+            try:
+                convs = _primary_conversations(room)
+                prev_path = dan_dir / "conversation-previous.md"
+                curr_path = dan_dir / "conversation-current.md"
+                _write_transport(prev_path, convs["previous"]["markdown"].encode("utf-8"))
+                _write_transport(curr_path, convs["current"]["markdown"].encode("utf-8"))
+                prev_line = (
+                    f"Previous conversation: {prev_path}"
+                    if convs["previous"]["ok"]
+                    else f"Previous conversation: {prev_path} (Unavailable: {convs['previous']['error']})"
+                )
+                curr_line = (
+                    f"Current conversation: {curr_path}"
+                    if convs["current"]["ok"]
+                    else f"Current conversation: {curr_path} (Unavailable: {convs['current']['error']})"
+                )
+                dan_body = (
+                    (REPO / "agents/prompts/catch_up_dan.md").read_text(encoding="utf-8")
+                    + f"\n\nOperation: {operation}\nRevision: {revision}\n"
+                    + "Members: " + ", ".join(f"M-{row['id']}" for row in packet["members"])
+                    + f"\nPacket: {folder / 'packet.json'}\n"
+                    + f"{prev_line}\n{curr_line}\n"
+                    + f"Background (live input): {folder / 'live.json'}\n"
+                    + f"Publish report atomically to: {dan_report_path}\n"
+                )
+                found_dan = room.message_by_key(dan_key)
+                if not found_dan["ok"]:
+                    if found_dan.get("code") != "not_found":
+                        _data(found_dan)
+                    (start_writer or launch_writer)(
+                        store, room, key=dan_key, body=dan_body, env=env,
+                        agents=DAN_WRITER_LADDER, title="Dan's catch-up report writer",
+                    )
+                    found_dan = room.message_by_key(dan_key)
+                dan_m1 = _data(found_dan)
+            except StaleBuildError:
+                raise
+            except _ProductionExit as exc:
+                if exc.result["code"] == 0:
+                    raise
+                dan_state = {
+                    "ok": False,
+                    "reason": exc.result["reason"],
+                    **{k: v for k, v in exc.result.items() if k not in ("ok", "code", "reason")},
+                }
+            except Exception as exc:
+                dan_state = {"ok": False, "reason": str(exc), "error_type": type(exc).__name__}
 
         started_parts: list[dict[str, Any]] = []
+        record_start_error: Exception | None = None
         for number, part in enumerate(chunks):
             _production_current(room, operation)
             chunk_dir = folder / str(number)
@@ -743,16 +802,27 @@ def run(
                 + f"Packet SHA-256: {_hash(chunk_raw)}\nPublish digest atomically to: {digest_path}\n"
             )
             key = f"hold-manager-writer:{operation}:{revision}:{number}:m1"
-            found = room.message_by_key(key)
-            if not found["ok"]:
-                if found.get("code") != "not_found":
-                    _data(found)
-                (start_writer or launch_writer)(
-                    store, room, key=key, body=body, env=env,
-                    agents=RECORD_WRITER_LADDER, title="Manager Mail catch-up writer",
-                )
+            try:
                 found = room.message_by_key(key)
-            m1 = _data(found)
+                if not found["ok"]:
+                    if found.get("code") != "not_found":
+                        _data(found)
+                    (start_writer or launch_writer)(
+                        store, room, key=key, body=body, env=env,
+                        agents=RECORD_WRITER_LADDER, title="Manager Mail catch-up writer",
+                    )
+                    found = room.message_by_key(key)
+                m1 = _data(found)
+            except StaleBuildError:
+                raise
+            except _ProductionExit as exc:
+                if exc.result["code"] == 0:
+                    raise
+                record_start_error = exc
+                break
+            except Exception as exc:
+                record_start_error = exc
+                break
             started_parts.append({
                 "number": number,
                 "chunk_raw": chunk_raw,
@@ -760,42 +830,17 @@ def run(
                 "body": body,
                 "m1": m1,
             })
-            if number == 0:
+
+        if dan_needed:
+            dan_text: str | None = None
+            if dan_state is None and dan_m1 is not None and dan_body is not None:
                 try:
-                    convs = _primary_conversations(room)
-                    prev_path = dan_dir / "conversation-previous.md"
-                    curr_path = dan_dir / "conversation-current.md"
-                    _write_transport(prev_path, convs["previous"]["markdown"].encode("utf-8"))
-                    _write_transport(curr_path, convs["current"]["markdown"].encode("utf-8"))
-                    prev_line = (
-                        f"Previous conversation: {prev_path}"
-                        if convs["previous"]["ok"]
-                        else f"Previous conversation: {prev_path} (Unavailable: {convs['previous']['error']})"
+                    dan_bytes = wait_for_digest(
+                        store, room, operation=operation, revision=revision, chunk="dan",
+                        m1=dan_m1, digest_path=dan_report_path, body=dan_body, env=env,
                     )
-                    curr_line = (
-                        f"Current conversation: {curr_path}"
-                        if convs["current"]["ok"]
-                        else f"Current conversation: {curr_path} (Unavailable: {convs['current']['error']})"
-                    )
-                    dan_body = (
-                        (REPO / "agents/prompts/catch_up_dan.md").read_text(encoding="utf-8")
-                        + f"\n\nOperation: {operation}\nRevision: {revision}\n"
-                        + "Members: " + ", ".join(f"M-{row['id']}" for row in packet["members"])
-                        + f"\nPacket: {folder / 'packet.json'}\n"
-                        + f"{prev_line}\n{curr_line}\n"
-                        + f"Background (live input): {folder / 'live.json'}\n"
-                        + f"Publish report atomically to: {dan_report_path}\n"
-                    )
-                    found_dan = room.message_by_key(dan_key)
-                    if not found_dan["ok"]:
-                        if found_dan.get("code") != "not_found":
-                            _data(found_dan)
-                        (start_writer or launch_writer)(
-                            store, room, key=dan_key, body=dan_body, env=env,
-                            agents=DAN_WRITER_LADDER, title="Dan's catch-up report writer",
-                        )
-                        found_dan = room.message_by_key(dan_key)
-                    dan_m1 = _data(found_dan)
+                    dan_text = dan_bytes.decode("utf-8")
+                    dan_state = {"ok": True, "sha256": _hash(dan_bytes)}
                 except StaleBuildError:
                     raise
                 except _ProductionExit as exc:
@@ -808,6 +853,29 @@ def run(
                     }
                 except Exception as exc:
                     dan_state = {"ok": False, "reason": str(exc), "error_type": type(exc).__name__}
+            elif dan_state is None:
+                dan_state = {"ok": False, "reason": "Dan's writer did not start"}
+
+            _production_current(room, operation)
+            latest = _data(room.manager_away())
+            arrived = (
+                int(latest.get("arrived_since_release") or 0)
+                if latest.get("operation") == operation
+                else 0
+            )
+            missing_reason = None if dan_state.get("ok") else str(dan_state.get("reason") or "unknown")
+            dan_msg_body = _report_message(
+                dan_report=dan_text,
+                member_count=len(packet["members"]),
+                arrived_since_release=arrived,
+                missing_reason=missing_reason,
+            )
+            dan_msg, _dan_created = ManagerAway(store).insert_dan_report(
+                operation, dan_msg_body, attested_actor=True, env=env,
+            )
+
+        if record_start_error is not None:
+            raise record_start_error
 
         digests = []
         for item in started_parts:
@@ -821,30 +889,6 @@ def run(
                 "digest_hash": _hash(digest),
                 "digest": digest.decode("utf-8"),
             })
-
-        dan_text: str | None = None
-        if dan_state is None and dan_m1 is not None and dan_body is not None:
-            try:
-                dan_bytes = wait_for_digest(
-                    store, room, operation=operation, revision=revision, chunk="dan",
-                    m1=dan_m1, digest_path=dan_report_path, body=dan_body, env=env,
-                )
-                dan_text = dan_bytes.decode("utf-8")
-                dan_state = {"ok": True, "sha256": _hash(dan_bytes)}
-            except StaleBuildError:
-                raise
-            except _ProductionExit as exc:
-                if exc.result["code"] == 0:
-                    raise
-                dan_state = {
-                    "ok": False,
-                    "reason": exc.result["reason"],
-                    **{k: v for k, v in exc.result.items() if k not in ("ok", "code", "reason")},
-                }
-            except Exception as exc:
-                dan_state = {"ok": False, "reason": str(exc), "error_type": type(exc).__name__}
-        elif dan_state is None:
-            dan_state = {"ok": False, "reason": "Dan's writer did not start"}
 
         rebuilt, manifest = build_packet(room, operation)
         if canonical(rebuilt) != raw_packet:
@@ -866,16 +910,7 @@ def run(
         final_packet, _ = build_packet(room, operation)
         if canonical(final_packet) != raw_packet:
             raise _ProductionExit(1, "stable packet changed before report insertion", report=handle)
-        latest = _data(room.manager_away())
-        arrived = int(latest.get("arrived_since_release") or 0)
-        missing_reason = None if dan_state.get("ok") else str(dan_state.get("reason") or "unknown")
-        body = _report_message(
-            dan_report=dan_text,
-            report_handle=handle,
-            member_count=len(packet["members"]),
-            arrived_since_release=arrived,
-            missing_reason=missing_reason,
-        )
+        body = _record_message(report_handle=handle, member_count=len(packet["members"]))
         row, created = ManagerAway(store).insert_report(operation, handle, body, attested_actor=True, env=env)
         # Only this revision's transport belongs to this invocation; a later retry may still use another.
         shutil.rmtree(folder)
@@ -886,6 +921,7 @@ def run(
             "created": created,
             "packet_hash": _hash(raw_packet),
             "dan_report": dan_state,
+            "dan_message": dan_msg,
         }
     except _ProductionExit as exc:
         return exc.result
