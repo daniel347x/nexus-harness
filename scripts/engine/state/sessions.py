@@ -2507,7 +2507,7 @@ def stop(
 #   id=engine.state.sessions@mark_stopped,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Admitted stop fact writer: cause='act' records stop_act_generation = generation (Claude/Neon) or 0 (OpenCode), preserves Part C explicit_closed, step-18 session_stop_receipts, I-3/expect_seat/App/job scope, purge and X22; cause='gone' writes live_state='stopped' leaving stop_act_generation untouched and never authoring close or coverage.,
+#   comment=Admitted stop fact writer: report the actual required listed actor act; cause='act' records stop_act_generation = generation (Claude/Neon) or 0 (OpenCode), preserves Part C explicit_closed, step-18 session_stop_receipts, I-3/expect_seat/App/job scope, purge and X22; cause='gone' writes live_state='stopped' leaving stop_act_generation untouched and never authoring close or coverage.,
 # ]
 def mark_stopped(
     tx: Any,
@@ -2526,7 +2526,7 @@ def mark_stopped(
     requester: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Keep stop admission and X22; first explicit close precedes the already-stopped return."""
+    """Keep stop admission and X22, report the required actor act, and record first explicit close before the stopped return."""
     if cause not in ("act", "gone"):
         raise StateRefused("invalid_argument", f"unknown stop cause {cause!r}")
     if explicit_close and cause != "act":
@@ -2556,7 +2556,7 @@ def mark_stopped(
         if actor_row is None or required_act not in actor_row["acts"]:
             raise StateRefused(
                 "act_not_listed",
-                f"{unit_kind}:{bare_unit} does not list act 'close' in config/field_ownership.toml",
+                f"{unit_kind}:{bare_unit} does not list act {required_act!r} in config/field_ownership.toml",
             )
         actor = f"{unit_kind}:{bare_unit}"
         if unit_kind == "app":

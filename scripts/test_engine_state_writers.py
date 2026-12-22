@@ -2567,8 +2567,17 @@ def test_program_gone_ring_finish_fences(tmp_path, monkeypatch, action, expected
 
 
 def test_request_close_admits_attested_starting_job_only_for_own_started_by_job(tmp_path, monkeypatch):
-    """T2BC-2: 4th exact close actor (attested listed job matching started_by_job), zero timeout code."""
-    cfg = _write_ownership_toml(tmp_path)
+    """T2BC-2: preserve job close admission and name the actual missing close or lifecycle_stop act."""
+    cfg = _write_ownership_toml(
+        tmp_path,
+        extra_actors_toml=(
+            '[[non_session_actors]]\n'
+            'id = "job:oc-lifecycle"\n'
+            'kind = "job"\n'
+            'unit = "oc-lifecycle.service"\n'
+            'acts = ["own_failure"]\n'
+        ),
+    )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
     store = _open_store()
@@ -2589,6 +2598,14 @@ def test_request_close_admits_attested_starting_job_only_for_own_started_by_job(
             with pytest.raises(StateRefused) as exc:
                 sessions.mark_stopped(tx, session="agy_daily", cause="act", attested_actor=True, env={})
             assert exc.value.code == "act_not_listed"
+            assert "does not list act 'close'" in exc.value.message
+
+            # The lifecycle owner has a distinct required act, not the general close act.
+            _setup_cgroup(tmp_path, monkeypatch, "oc-lifecycle")
+            with pytest.raises(StateRefused) as exc:
+                sessions.mark_stopped(tx, session="agy_daily", cause="act", attested_actor=True, env={})
+            assert exc.value.code == "act_not_listed"
+            assert "does not list act 'lifecycle_stop'" in exc.value.message
 
             # Listed job WITH "close" (job:oc-engine-daily) CANNOT close another job's or human session -> no_authority.
             _setup_cgroup(tmp_path, monkeypatch, "oc-engine-daily")
