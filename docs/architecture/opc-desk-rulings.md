@@ -22,7 +22,7 @@ flowchart TB
     subgraph ACTS["Desk CLI & Store Acts · scripts/oc_desk.py + scripts/engine/desk/store.py"]
         A_RUN["Desk run -> Tx1 and X8<br/>require running, unpurged desk-run child<br/>insert open run and exact items by root"]
         A_RULE["Desk.commit_ruling<br/>answer: running or stopped sender; purged alone refuses ask_sender_deleted<br/>recorded: deleted or non-session asker may have NULL answer and found ids<br/>Room.active_answer_for owns the answer chain; revisions and recipient disposition preserved<br/>post-commit memory ingest remains"]
-        A_FATE["oc.sh desk fate -> Desk.record_fate (close | confirm | overrule | wipe)<br/>close/confirm never touch messages;<br/>overrule/wipe with ruling_message_id sends superseding notice desk:fate:<id>:<rev>"]
+        A_FATE["oc.sh desk close DR-...<br/>confirm, overrule and wipe take the same ruling operand<br/>-> Desk.record_fate<br/>close/confirm never touch messages;<br/>overrule/wipe with ruling_message_id sends superseding notice desk:fate:<id>:<rev>"]
         A_FIN["finish or run-close<br/>preserve ruled items, release unexited items and surviving cards<br/>run-close: mark_stopped cause act with X22 in the Desk transaction"]
         A_REL["Desk.record_inbox_relay · Desk.relay_from_primary<br/>writes custody-validated steer + desk_relays(seq)"]
         A_EXP["oc.sh desk explain DR-... (read-only lookup default)<br/>--write-report | --start | --owed: Room.desk_explanations_active (report_ap IS NULL)<br/>-> capture page -> Desk.record_report_ap -> oc_seat.dispatch_two_tx(role='desk-explain')"]
