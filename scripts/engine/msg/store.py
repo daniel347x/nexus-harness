@@ -299,7 +299,7 @@ class Mail:
     #   id=msg@Mail.send,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Validate the ordinary envelope and delegate to state.messages.send_message under I-3 attestation, preserving provenance and answer gates. emergency=True explicitly declares a steer, ask or notice through the canonical emergency_key builder after attestation, with wake now; no raw sender override or implicit emergency producer.,
+    #   comment=Validate the ordinary envelope and delegate to state.messages.send_message under I-3 attestation, preserving provenance and answer gates. Answers omit to and use Core's root-ask destination resolver: the sender's recorded seat when present, otherwise its exact session. emergency=True explicitly declares a steer, ask or notice through the canonical emergency_key builder after attestation, with wake now; no raw sender override or implicit emergency producer.,
     # ]
     def send(
         self,
@@ -325,7 +325,7 @@ class Mail:
         emergency: bool = False,
         tx: Tx | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        """Validate the envelope and send through Core, optionally declaring an attributable emergency."""
+        """Validate the envelope, delegate answer routing to Core, and optionally declare an attributable emergency."""
         if not isinstance(kind, str) or kind not in SENDABLE_KINDS:
             raise InvalidEnvelope(
                 f"kind {kind!r} is not sendable through Mail.send; allowed: {', '.join(sorted(SENDABLE_KINDS))}"
@@ -346,7 +346,7 @@ class Mail:
 
         if kind == "answer":
             if to is not None:
-                raise InvalidEnvelope("kind='answer' addresses the root ask's session sender; omit 'to'")
+                raise InvalidEnvelope("kind='answer' resolves its destination from the root ask; omit 'to'")
             if type(reply_to) is not int or reply_to <= 0:
                 raise StateRefused("invalid_argument", "kind='answer' requires a positive integer reply_to")
             norm_to: str | None = None

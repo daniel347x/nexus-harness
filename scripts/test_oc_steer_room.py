@@ -609,7 +609,7 @@ def test_mail_send_answer_uses_root_sender_and_refuses_no_reply_address(
         assert ans2["delivery"] == "steer"
 
         # 3. Caller-supplied `to` on answer is refused
-        with pytest.raises(InvalidEnvelope):
+        with pytest.raises(InvalidEnvelope, match="resolves its destination from the root ask; omit 'to'"):
             mail.send(kind="answer", reply_to=ask1["id"], to="role:inbox", body="bad", env=answerer_env)
 
         # 4. Ask with non-session sender (job:oc-tripwire) refuses no_reply_address
