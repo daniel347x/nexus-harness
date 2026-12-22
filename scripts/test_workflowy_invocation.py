@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from pathlib import Path
 import socket
 import threading
 import uuid
@@ -17,12 +19,21 @@ import pytest
 import workflowy_invocation as I
 
 
+PRIVATE_NOT_SENT_DATA = {'code': 'upstream_not_sent', 'outcome': 'not_sent', 'retryable': True}
+
+
+def private_not_sent_error():
+    return {'code': -32603, 'message': 'Client failed to connect: All connection attempts failed',
+            'data': deepcopy(PRIVATE_NOT_SENT_DATA)}
+
+
 def result(payload, **extra):
     return {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload, **extra}
 
 
 class Peer:
-    def __init__(self, fault=None, *, advertised=True, sse=False, fault_on=None, rejection=None):
+    def __init__(self, fault=None, *, advertised=True, sse=False, fault_on=None, rejection=None,
+                 recovery_outcome='receipt', restart_after_marker=False):
         self.fault, self.advertised, self.sse = fault, advertised, sse
         self.requests, self.initializes, self.effects = [], [], []
         self.receipts = {}
@@ -30,6 +41,8 @@ class Peer:
         self.reader = None
         self.fault_on = fault_on
         self.rejection = rejection
+        self.recovery_outcome = recovery_outcome
+        self.restart_after_marker = restart_after_marker
 
     def tool(self, request):
         self.requests.append(deepcopy(request))
@@ -42,6 +55,20 @@ class Peer:
             I.validate_invocation_id(key)
         recover = carrier and carrier['intent'] == 'recover'
         fault = self.fault if not self.fault_on or self.fault_on == (request['params']['name'], args['verb']) else None
+        if fault == 'private-not-sent' and not self.tool_faults:
+            self.tool_faults += 1
+            return ('rpc-error', private_not_sent_error())
+        if fault == 'recover-private-not-sent' and recover:
+            if self.tool_faults == 1:
+                self.tool_faults += 1
+                return ('rpc-error', private_not_sent_error())
+            if self.restart_after_marker and self.tool_faults == 2:
+                self.tool_faults += 1
+                return I.error_result({'code': 'restarting', 'message': 'draining', 'outcome': 'not_sent',
+                                       'retryable': True, 'retry_after': 0.001, 'invocation_id': key})
+            if self.recovery_outcome == 'conflict':
+                return I.error_result({'code': 'invocation_key_conflict', 'message': 'conflict',
+                                       'outcome': 'not_sent', 'retryable': False, 'invocation_id': key})
         if fault == '404' and not self.tool_faults:
             self.tool_faults += 1
             return '404'
@@ -59,7 +86,7 @@ class Peer:
             return I.error_result({'code': 'invocation_key_conflict', 'message': 'conflict', 'outcome': 'not_sent',
                                    'retryable': False, 'invocation_id': key})
         if recover:
-            if fault == 'unknown':
+            if fault == 'unknown' or self.recovery_outcome == 'unknown':
                 return I.error_result({'code': 'upstream_outcome_unknown', 'message': 'receipt missing',
                                        'outcome': 'unknown', 'retryable': False, 'reason': 'not_found',
                                        'invocation_id': key, 'recovery': 'read_back_before_retry'})
@@ -74,7 +101,8 @@ class Peer:
             reply['_meta'] = {I.META_KEY: {'protocol': 1, 'invocation_id': key, 'state': 'completed',
                                           'replayed': False, 'retained': True}}
             self.receipts[key] = deepcopy(reply)
-        if fault in {'lost', 'unknown', 'recover-404', 'rollback', 'recover-forbidden', 'lost-sse', '500', 'malformed'} and not self.tool_faults:
+        if fault in {'lost', 'unknown', 'recover-404', 'rollback', 'recover-forbidden', 'lost-sse',
+                     '500', 'malformed', 'recover-private-not-sent'} and not self.tool_faults:
             self.tool_faults += 1
             if fault == 'rollback':
                 self.advertised = False
@@ -153,7 +181,8 @@ def serving(peer):
             if reply == 'lost-sse':
                 self.answer(200, b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":0,"progress":1}}\n\n', sse=True)
                 return
-            message = json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': reply}).encode()
+            member, payload = ('error', reply[1]) if isinstance(reply, tuple) and reply[0] == 'rpc-error' else ('result', reply)
+            message = json.dumps({'jsonrpc': '2.0', 'id': request['id'], member: payload}).encode()
             if peer.sse:
                 message = b': keepalive\r\n\r\nevent: message\r\ndata: ' + message + b'\r\n\r\n'
             self.answer(200, message, sse=peer.sse)
@@ -201,24 +230,202 @@ def _stage_workflowy_config(
     return cfg
 
 
-@pytest.fixture(params=['http', 'fastmcp', 'sdk'])
-def adapter(request, tmp_path, monkeypatch):
+def workflowy_adapter(route, *, config_path=None):
     import oc_common
     import oc_view
-    if request.param != 'http':
+    if route == 'http':
+        return oc_common.WorkflowyHTTP(config_path=config_path)
+    if route == 'view-http':
+        return oc_view.WorkflowyHTTP(config_path=config_path)
+    assert route in {'fastmcp', 'sdk'}
+    return oc_view.Workflowy(lightweight=route == 'sdk', config_path=config_path)
+
+
+@pytest.fixture(params=['http', 'view-http', 'fastmcp', 'sdk'])
+def adapter(request, tmp_path, monkeypatch):
+    if request.param in {'fastmcp', 'sdk'}:
         pytest.importorskip('fastmcp')
     original_sleep = asyncio.sleep
     async def fast_sleep(delay):
         await original_sleep(0)
     monkeypatch.setattr(I.asyncio, 'sleep', fast_sleep)
     def connect(url):
-        _stage_workflowy_config(tmp_path, monkeypatch, url=url)
-        return oc_common.WorkflowyHTTP() if request.param == 'http' else oc_view.Workflowy(lightweight=request.param == 'sdk')
+        config = _stage_workflowy_config(tmp_path, monkeypatch, url=url)
+        return workflowy_adapter(request.param, config_path=config)
     return connect
+
+
+def observe_adapter_sends(wf, *, after_error=None):
+    """Observe the real adapter; never replace its transport or recovery algorithm."""
+    attempts, failures = [], []
+    original = wf._send_tool
+
+    async def send(family, args):
+        attempts.append({'family': family, 'arguments': deepcopy(args)})
+        try:
+            return await original(family, args)
+        except Exception as error:
+            leaves = I._leaves(error)
+            failures.append({'type': type(error).__module__ + '.' + type(error).__name__,
+                             'errors': [I.as_dict(getattr(leaf, 'error', None)) for leaf in leaves],
+                             'not_sent': I.not_sent(error)})
+            if after_error:
+                after_error()
+            raise
+
+    wf._send_tool = send
+    return attempts, failures
 
 
 def carriers(peer):
     return [r['params']['arguments']['params'].get('_nexus') for r in peer.requests]
+
+
+@pytest.mark.parametrize('sse', [False, True], ids=['json', 'sse'])
+def test_private_rpc_not_sent_reopens_same_canonical_invocation(adapter, sse, record_property):
+    peer = Peer('private-not-sent', sse=sse)
+    params = {'node_handle': 'x', 'text': 'once', 'nested': {'values': ['original']}}
+    semantic = deepcopy(params)
+    with serving(peer) as url:
+        wf = adapter(url)
+        attempts, failures = observe_adapter_sends(
+            wf, after_error=lambda: params['nested']['values'].append('caller mutation after await'))
+
+        async def run():
+            async with wf:
+                answer = json.loads(await wf.call('node', 'append_note', params))
+                assert answer['success']
+                assert wf.last_result['_meta'][I.META_KEY]['invocation_id'] == wf.last_invocation_id
+        asyncio.run(run())
+    assert params != semantic
+    assert len(peer.effects) == 1 and len(peer.initializes) == 2
+    sent = carriers(peer)
+    assert len(sent) == len(attempts) == 2
+    assert len({item['invocation_id'] for item in sent}) == 1
+    I.validate_invocation_id(sent[0]['invocation_id'])
+    assert [item['intent'] for item in sent] == ['invoke', 'invoke']
+    assert attempts[0] == attempts[1]
+    assert peer.effects[0][2] == semantic
+    assert len(failures) == 1 and failures[0]['not_sent'] is True
+    assert failures[0]['errors'] == [private_not_sent_error()]
+    record_property('actual_failures', json.dumps(failures))
+    record_property('attempts', json.dumps(attempts))
+
+
+@pytest.mark.parametrize('sse', [False, True], ids=['json', 'sse'])
+@pytest.mark.parametrize('outcome', ['receipt', 'unknown', 'conflict'])
+@pytest.mark.parametrize('restarting', [False, True], ids=['marker', 'marker-then-restarting'])
+def test_private_rpc_not_sent_keeps_earlier_recover_intent(adapter, sse, outcome, restarting, record_property):
+    peer = Peer('recover-private-not-sent', sse=sse, recovery_outcome=outcome,
+                restart_after_marker=restarting)
+    params = {'node_handle': 'x', 'text': 'once', 'nested': ['unchanged']}
+    with serving(peer) as url:
+        wf = adapter(url)
+        attempts, failures = observe_adapter_sends(wf)
+
+        async def run():
+            async with wf:
+                answer = json.loads(await wf.call('node', 'append_note', params))
+                if outcome == 'receipt':
+                    assert answer['success'] and wf.last_result['_meta'][I.META_KEY]['replayed'] is True
+                else:
+                    expected = 'upstream_outcome_unknown' if outcome == 'unknown' else 'invocation_key_conflict'
+                    assert answer['error']['code'] == expected and answer['error']['retryable'] is False
+        asyncio.run(run())
+    sent = carriers(peer)
+    assert len(peer.effects) == 1
+    assert len(sent) == len(attempts) == len(peer.initializes) == (4 if restarting else 3)
+    assert len({item['invocation_id'] for item in sent}) == 1
+    assert [item['intent'] for item in sent] == ['invoke'] + ['recover'] * (len(sent) - 1)
+    assert all({k: v for k, v in a['arguments']['params'].items() if k != '_nexus'} == params for a in attempts)
+    assert len(failures) == 2
+    assert failures[0]['not_sent'] is False
+    assert failures[1]['not_sent'] is True and failures[1]['errors'] == [private_not_sent_error()]
+    record_property('actual_failures', json.dumps(failures))
+    record_property('attempts', json.dumps(attempts))
+
+
+@pytest.mark.parametrize('error_type', ['rpc', 'sdk'])
+@pytest.mark.parametrize('wrapping', ['direct', 'cause', 'group'])
+@pytest.mark.parametrize('rpc_code,data,expected', [
+    pytest.param(-32603, PRIVATE_NOT_SENT_DATA, True, id='complete'),
+    pytest.param(-32603, {**PRIVATE_NOT_SENT_DATA, 'unrelated': {'accepted': True}}, True, id='extra-keys'),
+    pytest.param(-32602, PRIVATE_NOT_SENT_DATA, False, id='wrong-numeric-code'),
+    pytest.param(-32603, None, False, id='missing-or-null-data'),
+    pytest.param(-32603, {}, False, id='empty-data'),
+    pytest.param(-32603, [], False, id='list-data'),
+    pytest.param(-32603, 'upstream_not_sent not_sent true', False, id='prose-data'),
+    pytest.param(-32603, {**PRIVATE_NOT_SENT_DATA, 'code': 'other'}, False, id='wrong-data-code'),
+    pytest.param(-32603, {**PRIVATE_NOT_SENT_DATA, 'outcome': 'unknown'}, False, id='wrong-outcome'),
+] + [
+    pytest.param(-32603, {k: v for k, v in PRIVATE_NOT_SENT_DATA.items() if k != member}, False,
+                 id='missing-' + member) for member in PRIVATE_NOT_SENT_DATA
+] + [
+    pytest.param(-32603, {**PRIVATE_NOT_SENT_DATA, 'retryable': value}, False, id='retryable-' + label)
+    for label, value in [('false', False), ('null', None), ('string', 'true'), ('one', 1), ('zero', 0)]
+])
+def test_private_rpc_not_sent_requires_exact_data_and_preserved_envelope(error_type, wrapping, rpc_code, data, expected):
+    from mcp.shared.exceptions import MCPError
+    message = 'Client failed to connect: All connection attempts failed; upstream_not_sent not_sent true'
+    error = (I.RPCFailure({'code': rpc_code, 'message': message, 'data': deepcopy(data)})
+             if error_type == 'rpc' else MCPError(rpc_code, message, deepcopy(data)))
+    error.__cause__ = ConnectionRefusedError('old socket refusal must not override the received envelope')
+    assert I.not_sent(wrap_error(error, wrapping)) is expected
+    assert I.not_sent(ExceptionGroup('all leaves must qualify', [error, ConnectionRefusedError()])) is expected
+    assert not I.not_sent(ExceptionGroup('mixed safe and ambiguous', [error, ConnectionResetError()]))
+    assert not I.not_sent(I.RPCFailure({'code': '-32603', 'message': message, 'data': PRIVATE_NOT_SENT_DATA}))
+    assert not I.not_sent(RuntimeError(message))
+    assert I.not_sent(ConnectionRefusedError())
+    assert I.not_sent(MCPError(-32600, 'Session not found'))
+
+
+def test_external_nexus_private_not_sent_recovery(tmp_path, monkeypatch, record_property):
+    """J1 child: only an explicitly supplied disposable NEXUS fixture may select this test."""
+    config_file = os.environ.get('OC_NEXUS_JOIN_CONFIG')
+    if not config_file:
+        pytest.skip('external disposable NEXUS fixture was not supplied; this is not joined evidence')
+    config = json.loads(Path(config_file).read_text(encoding='utf-8'))
+    route, join_case = config['adapter'], config['join_case']
+    assert route in {'http', 'view-http', 'fastmcp', 'sdk'}
+    assert join_case in {'initial collision', 'earlier loss'}
+    cfg = _stage_workflowy_config(tmp_path, monkeypatch, url=config['endpoint'], token=config['token'])
+    wf = workflowy_adapter(route, config_path=cfg)
+    attempts, failures = observe_adapter_sends(wf)
+    params = {'join_case': join_case, 'text': 'once'}
+
+    async def run():
+        async with wf:
+            assert wf._invocation_capable is True
+            answer = json.loads(await wf.call('system', 'effect', params))
+            assert answer['success']
+            return I.as_dict(wf.last_result)
+    reply = asyncio.run(run())
+    sent = [a['arguments']['params']['_nexus'] for a in attempts]
+    assert len({item['invocation_id'] for item in sent}) == 1
+    I.validate_invocation_id(sent[0]['invocation_id'])
+    assert [item['intent'] for item in sent] == (
+        ['invoke', 'invoke'] if join_case == 'initial collision' else ['invoke', 'recover', 'recover'])
+    assert all({k: v for k, v in a['arguments']['params'].items() if k != '_nexus'} == params for a in attempts)
+    marked = [error for error in failures if error['not_sent']]
+    assert len(marked) == 1 and marked[0]['errors'] == [private_not_sent_error()]
+    assert len(failures) == (1 if join_case == 'initial collision' else 2)
+    metadata = reply['_meta'][I.META_KEY]
+    assert metadata['invocation_id'] == sent[0]['invocation_id']
+    assert metadata['replayed'] is (join_case == 'earlier loss')
+    import importlib.metadata
+    import subprocess
+    import sys
+    import fastmcp
+    import mcp
+    root = Path(__file__).resolve().parents[1]
+    evidence = {'adapter': route, 'join_case': join_case, 'attempts': attempts, 'failures': failures,
+                'metadata': metadata, 'python': sys.executable, 'source': str(Path(I.__file__).resolve()),
+                'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
+                'tree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=root, text=True).strip(),
+                'fastmcp': importlib.metadata.version('fastmcp'), 'mcp': importlib.metadata.version('mcp'),
+                'fastmcp_import': fastmcp.__file__, 'mcp_import': mcp.__file__}
+    record_property('joined_companion_evidence', json.dumps(evidence))
+    print('J1_COMPANION_EVIDENCE ' + json.dumps(evidence))
 
 
 @pytest.mark.parametrize('fault', ['lost', 'lost-sse', 'restarting', '404', 'recover-404', '500', 'malformed'])
@@ -397,9 +604,9 @@ def test_structured_session_rejection_reopens_actual_adapter_with_same_key(adapt
     assert len({item['invocation_id'] for item in sent}) == 1
     assert [item['intent'] for item in sent] == (['invoke', 'invoke'] if fault == '404' else
                                                ['invoke', 'recover', 'recover'])
-    import oc_common
+    import oc_view
     rejection = failures[-1]
-    if isinstance(wf, oc_common.WorkflowyHTTP):
+    if isinstance(wf, oc_view.WorkflowyHTTP):
         assert rejection['type'] == 'workflowy_invocation.TransportFailure' and rejection['not_sent']
     else:
         assert rejection['type'] == 'mcp.shared.exceptions.MCPError'
@@ -522,7 +729,7 @@ def test_reply_over_the_limit_fails_at_once_and_the_session_stays_usable(adapter
         wf = adapter(url)
         async def run():
             async with wf:
-                if isinstance(wf, oc_common.WorkflowyHTTP):
+                if isinstance(wf, oc_view.WorkflowyHTTP):
                     return await wf.call('node', verb, {'node_handle': 'big'})  # the stdlib client has no limit
                 with pytest.raises(I.ReplyTooLarge) as error:
                     await wf.call('node', verb, {'node_handle': 'big'})
@@ -530,7 +737,7 @@ def test_reply_over_the_limit_fails_at_once_and_the_session_stays_usable(adapter
                 assert error.value.error['code'] == I.REPLY_TOO_LARGE
                 return await wf.call('node', 'read', {'node_handle': 'small'})
         asyncio.run(asyncio.wait_for(run(), 60))
-    assert len(peer.effects) == len(peer.requests) == (1 if isinstance(wf, oc_common.WorkflowyHTTP) else 2)
+    assert len(peer.effects) == len(peer.requests) == (1 if isinstance(wf, oc_view.WorkflowyHTTP) else 2)
     assert len(peer.initializes) == 1
 
 
@@ -561,7 +768,7 @@ def test_sdk_without_the_lift_stops_after_repeated_stream_ends(adapter, monkeypa
     peer.reader = big_reader(600 * 1024)
     with serving(peer) as url:
         wf = adapter(url)
-        if isinstance(wf, oc_common.WorkflowyHTTP):
+        if isinstance(wf, oc_view.WorkflowyHTTP):
             pytest.skip('the stdlib client has no SSE event limit')
         import httpx2
         from mcp.client import streamable_http
