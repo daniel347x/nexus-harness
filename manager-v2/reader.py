@@ -1827,6 +1827,45 @@ def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int
 
 
 # @beacon[
+#   id=opc-v2@turn_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-read-aloud,
+#   kind=ast,
+#   comment=Serve /api/v2/sessions/<sid>/turns/<msg_id>: one turn's full text via session_turns (live or historical across Claude, OpenCode and Neon), 404 turn_not_found when absent; avoids excerpt truncation for Read Aloud.,
+# ]
+def turn_payload(room: Room, sid: str, msg_id: str) -> dict[str, Any]:
+    """`GET /api/v2/sessions/<sid>/turns/<msg_id>`: one turn's full text from its live or archived decoder."""
+    row = session_row(room, sid)
+    turns, _position, _total, _meta, source, copy, _marks = session_turns(
+        room, sid, row, None, include_turn_marks=False,
+    )
+    target_subject = f"turn:{sid}@{msg_id}"
+    matched: dict[str, Any] | None = None
+    for turn in turns:
+        subj = turn.get("subject")
+        if isinstance(subj, str) and (subj == target_subject or ("@" in subj and subj.split("@", 1)[1] == msg_id)):
+            matched = turn
+            break
+        if isinstance(turn.get("native_turn_id"), str) and turn["native_turn_id"] == msg_id:
+            matched = turn
+            break
+    if matched is None:
+        for turn in turns:
+            if turn.get("seq") is not None and str(turn["seq"]) == msg_id:
+                matched = turn
+                break
+    if matched is None:
+        raise MarkBridgeError(404, "turn_not_found", f"no turn {msg_id!r} in {sid}")
+    return {
+        "ok": True,
+        "available": True,
+        "session_id": sid,
+        "source": source,
+        "copy": copy,
+        "turn": matched,
+    }
+
+
+# @beacon[
 #   id=opc-v2@tool_payload,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,

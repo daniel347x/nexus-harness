@@ -323,6 +323,11 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(ra.check_key(dict(KEY)), KEY)
         self.assertEqual(ra.check_key({**KEY, "part": "thinking:12"})["part"], "thinking:12")
         self.assertEqual(ra.check_key({**KEY, "backend": "opencode"})["backend"], "opencode")
+        self.assertEqual(ra.check_key({**KEY, "backend": "antigravity"})["backend"], "antigravity")
+        self.assertEqual(
+            ra.check_key({**KEY, "conversation": "4251fe6b-a1ac-402e-8ed2-8f6108da1c67:agent-a12"})["conversation"],
+            "4251fe6b-a1ac-402e-8ed2-8f6108da1c67:agent-a12",
+        )
         self.assertIsNot(ra.check_key(dict(KEY)), KEY)  # a normalized copy, never the caller's dict
 
     def test_a_bad_key_is_a_schema_error(self):
@@ -1794,7 +1799,7 @@ class RouteTests(unittest.TestCase):
                                  "transcript_path": str(path), "close_requested_at": None}})
         self.httpd.room = room
         code, headers, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "claude", "targetRef": sid, "before": "u-2"}))
+            "session": sid, "before": "u-2"}))
         self.assertEqual(code, 200, data)
         self.assertEqual((data["backend"], data["source"], data["status"]), ("read-aloud", "claude", "stored"))
         self.assertEqual(data["text"], "[USER]\nhello\n\n---\n\n[ASSISTANT]\nhi")
@@ -1830,7 +1835,7 @@ class RouteTests(unittest.TestCase):
         self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "opencode", "engine_session_id": sid,
                                             "close_requested_at": None}})
         code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "opencode", "id": sid, "before": before,
+            "session": sid, "before": before,
             "historyMode": "budgeted", "budgetBytes": "8192"}))
         self.assertEqual(code, 200, data)
         self.assertEqual(calls, [(sid, None, None, 0), (sid, None, None, 0)])
@@ -1838,25 +1843,96 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(data["text"], "[USER]\nopencode prose")
         self.assertEqual((data["turns"], data["users"]), (1, 1))
 
+    def test_the_antigravity_context_route_answers_live_and_archived_engines(self):
+        import agy_records
+        import history_archive
+        import history_fixture as hf
+        from types import SimpleNamespace
+
+        # 1. Live Neon (antigravity) through Handler._source -> agy_records.read_conversation
+        agy_uuid = "286296d3-1111-4222-8333-444455556666"
+        agy_sid = "agy-" + agy_uuid
+        engine_sid = "3973a7e4-1111-4222-8333-444455556666"
+        neon_path = pathlib.Path(self.temp) / "neon.jsonl"
+        neon_records = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+             "created_at": "2026-12-15T10:00:00Z", "content": "neon prompt"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+             "model": "gemini-4-neon-xhigh", "created_at": "2026-12-15T10:00:01Z", "content": "neon first answer"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+             "model": "gemini-4-neon-xhigh", "created_at": "2026-12-15T10:00:02Z", "content": "neon target answer"},
+        ]
+        neon_path.write_text("\n".join(json.dumps(r) for r in neon_records) + "\n", encoding="utf-8")
+        before_id = agy_records.agy_row_uuid(agy_sid, engine_sid, 2)
+        self.httpd.room = RoomDouble({agy_sid: {
+            "id": agy_sid, "engine": "antigravity", "engine_session_id": engine_sid,
+            "transcript_path": str(neon_path), "run_dir": None, "close_requested_at": None,
+        }})
+        code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
+            "session": agy_sid, "before": before_id}))
+        self.assertEqual(code, 200, data)
+        self.assertEqual((data["backend"], data["source"], data["status"]), ("read-aloud", "antigravity", "stored"))
+        self.assertEqual(data["text"], "[USER]\nneon prompt\n\n---\n\n[ASSISTANT]\nneon first answer")
+        self.assertEqual((data["turns"], data["users"]), (2, 1))
+
+        # 2. Archived (History) sessions across Claude, OpenCode, and Neon resolve source from context_key
+        archive_path = pathlib.Path(self.temp) / "history.sqlite3"
+        arch = hf.Archive(archive_path)
+        cl_sid = "cc-aaaaaaaa-1111-4222-8333-444455556666"
+        oc_sid = "ses_archived0001"
+        ng_sid = "agy-bbbbbbbb-1111-4222-8333-444455556666"
+        arch.add(f"claude:{cl_sid}", turns=[
+            {**hf.user(0, 1_800_000_000_000, "old claude ask"), "id": "u-arch-1"},
+            {**hf.assistant(1, 1_800_000_010_000, "old claude target"), "id": "a-arch-2"},
+        ], title="Archived Claude", role="worker", source=hf.host_record(cl_sid[3:], role="worker"))
+        arch.add(f"opencode:{oc_sid}", turns=[
+            {**hf.user(0, 1_800_000_000_000, "old opencode ask"), "id": "msg_arch_1"},
+            {**hf.assistant(1, 1_800_000_010_000, "old opencode target"), "id": "msg_arch_2"},
+        ], title="Archived OpenCode", role="worker")
+        arch.add(f"antigravity:{ng_sid}", turns=[
+            {**hf.user(0, 1_800_000_000_000, "old neon ask"), "id": "step-arch-1"},
+            {**hf.assistant(1, 1_800_000_010_000, "old neon target"), "id": "step-arch-2"},
+        ], title="Archived Neon", role="worker")
+        arch.close()
+
+        real_archive = history_archive.HistoryArchive(
+            settings=lambda: SimpleNamespace(archive_path=str(archive_path))
+        )
+        self.addCleanup(real_archive._close)
+        self.httpd.history_archive = real_archive
+        self.httpd.room = RoomDouble({})
+        for sid, before, expected_source, expected_text in (
+            (cl_sid, "a-arch-2", "claude", "[USER]\nold claude ask"),
+            (oc_sid, "msg_arch_2", "opencode", "[USER]\nold opencode ask"),
+            (ng_sid, "step-arch-2", "antigravity", "[USER]\nold neon ask"),
+        ):
+            with self.subTest(archived_sid=sid):
+                code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
+                    "session": sid, "before": before}))
+                self.assertEqual(code, 200, data)
+                self.assertEqual(data["source"], expected_source)
+                self.assertEqual(data["text"], expected_text)
+
     def test_the_context_route_refuses_an_incomplete_or_unknown_cut(self):
         uuid = "9b8c7d60-1111-4222-8333-444455556666"
         sid = "cc-" + uuid
         self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "claude", "engine_session_id": uuid,
                                             "transcript_path": str(pathlib.Path(self.temp) / "none.jsonl"),
                                             "close_requested_at": None}})
-        cases = [{"backend": "claude", "targetRef": sid},
-                 {"backend": "opencode", "id": "ses_1"},
-                 {"backend": "claude", "targetRef": sid, "before": "u1", "historyMode": "recent"},
-                 {"backend": "claude", "targetRef": sid, "before": "u1", "budgetBytes": "lots"},
-                 {"backend": "claude", "before": "u1"}]
+        cases = [{"session": sid},
+                 {"before": "u1"},
+                 {"session": sid, "before": "u1", "historyMode": "recent"},
+                 {"session": sid, "before": "u1", "budgetBytes": "lots"},
+                 {"backend": "claude", "targetRef": sid, "before": "u1"},
+                 {"backend": "opencode", "id": "ses_1", "before": "u1"}]
         for query in cases:
             with self.subTest(query=query):
                 code, _, data = self.request("GET", self.url("/api/read-aloud/context", query))
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
-        code, _, data = self.request("GET", "/api/read-aloud/context?backend=claude&backend=opencode&before=u1")
+        code, _, data = self.request("GET", "/api/read-aloud/context?session=cc-1&session=cc-2&before=u1")
         self.assertEqual((code, data["status"]), (400, "schema"), data)
 
-    def test_the_context_route_refuses_unknown_backend_or_extra_query_fields(self):
+    def test_the_context_route_refuses_extra_query_fields(self):
         uuid = "9b8c7d60-1111-4222-8333-444455556666"
         sid = "cc-" + uuid
         path = pathlib.Path(self.temp) / "claude.jsonl"
@@ -1866,9 +1942,9 @@ class RouteTests(unittest.TestCase):
             "message": {"role": "user", "content": "hello"}}) + "\n", encoding="utf-8")
         self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "claude", "engine_session_id": uuid,
                                             "transcript_path": str(path), "close_requested_at": None}})
-        for query in ({"backend": "claude", "targetRef": sid, "before": "u-1", "extra": "x"},
-                      {"targetRef": sid, "before": "u-1"},
-                      {"backend": "chatgpt", "targetRef": sid, "before": "u-1"}):
+        for query in ({"session": sid, "before": "u-1", "extra": "x"},
+                      {"session": sid, "before": "u-1", "backend": "claude"},
+                      {"targetRef": sid, "before": "u-1"}):
             with self.subTest(query=query):
                 code, _, data = self.request("GET", self.url("/api/read-aloud/context", query))
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
@@ -1884,7 +1960,7 @@ class RouteTests(unittest.TestCase):
         self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "claude", "engine_session_id": uuid,
                                             "transcript_path": str(path), "close_requested_at": None}})
         code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "claude", "targetRef": sid, "before": "u-missing"}))
+            "session": sid, "before": "u-missing"}))
         self.assertEqual((code, data["status"]), (404, "not_found"))
 
         osid = "ses_manager0001"
@@ -1894,8 +1970,21 @@ class RouteTests(unittest.TestCase):
         self.httpd.room = RoomDouble({osid: {"id": osid, "engine": "opencode", "engine_session_id": osid,
                                              "close_requested_at": None}})
         code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "opencode", "id": osid, "before": "msg_9_m"}))
+            "session": osid, "before": "msg_9_m"}))
         self.assertEqual((code, data["status"]), (404, "not_found"))
+
+    def test_the_item_route_accepts_antigravity_backend(self):
+        agy_key = {"backend": "antigravity", "conversation": "286296d3-1111-4222-8333-444455556666",
+                   "message": "step-1", "part": "text"}
+        payload = {"schemaVersion": 1, "key": agy_key, "sourceHash": SOURCE_HASH, "text": TEXT,
+                   "meta": {"provider": "anthropic"}}
+        code, _, saved = self.request("POST", "/api/read-aloud/item", payload, door=True)
+        self.assertEqual(code, 200, saved)
+        self.assertIs(saved["found"], True)
+        code, _, found = self.request("GET", self.url("/api/read-aloud/item", agy_key))
+        self.assertEqual(code, 200, found)
+        self.assertEqual((found["found"], found["id"]), (True, saved["id"]))
+        self.assertEqual(found["item"]["key"], agy_key)
 
     def test_the_item_route_saves_then_finds_the_same_result(self):
         payload = {"schemaVersion": 1, "key": dict(KEY), "sourceHash": SOURCE_HASH, "text": TEXT,

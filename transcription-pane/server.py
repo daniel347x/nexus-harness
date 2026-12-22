@@ -1565,7 +1565,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-read-aloud@Handler._read_aloud_route,
     #   slice_labels=opc-pane,opc-read-aloud,
     #   kind=ast,
-    #   comment=HTTP router for Read Aloud API routes: GET settings/item/context and POST settings/test/catalog, item, cue, audio. Today /context accepts only backend=claude&targetRef or backend=opencode&id (+ before) and returns 400 for phone Claude id and all antigravity (Neon) calls before reaching self._source(sid) and note_context.before.,
+    #   comment=HTTP router for Read Aloud API routes: GET settings/item/context and POST settings/test/catalog, item, cue, audio. GET /context takes one unified session param plus before (and optional historyMode/budgetBytes), resolving live or archived Claude, OpenCode and Neon sessions via self._source(sid) and note_context.before.,
     # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
@@ -1599,17 +1599,9 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in ("whole", "budgeted") or not re.fullmatch(r"[0-9]{1,7}", budget):
                     return fail(400, "schema", "historyMode whole|budgeted and an integer budgetBytes")
                 budget = int(budget)
-                req_backend = q.get("backend")
-                if req_backend == "claude":
-                    if set(q) - {"backend", "targetRef", "before", "historyMode", "budgetBytes"} or "targetRef" not in q or "before" not in q:
-                        return fail(400, "schema", "context needs backend=claude&targetRef or backend=opencode&id, and before")
-                    sid = q["targetRef"]
-                elif req_backend == "opencode":
-                    if set(q) - {"backend", "id", "before", "historyMode", "budgetBytes"} or "id" not in q or "before" not in q:
-                        return fail(400, "schema", "context needs backend=claude&targetRef or backend=opencode&id, and before")
-                    sid = q["id"]
-                else:
-                    return fail(400, "schema", "context needs backend=claude&targetRef or backend=opencode&id, and before")
+                if set(q) - {"session", "before", "historyMode", "budgetBytes"} or "session" not in q or "before" not in q:
+                    return fail(400, "schema", "context needs session and before")
+                sid = q["session"]
                 backend, address, facts = self._source(sid)
                 context_key = (address[0] if backend == "history" else facts["engine"] + ":" + facts["id"])
                 key = item_keys.message_key(context_key, q["before"])
@@ -1621,7 +1613,8 @@ class Handler(BaseHTTPRequestHandler):
                 text, boundaries, users = note_context.before(
                     self._item_read_page, backend, address, span[0], mode, budget)
                 excluded = 0
-                body = json.dumps({"schemaVersion": 1, "backend": "read-aloud", "source": q["backend"], "status": "stored",
+                source = context_key.split(":", 1)[0] if backend == "history" else backend
+                body = json.dumps({"schemaVersion": 1, "backend": "read-aloud", "source": source, "status": "stored",
                                    "text": text, "historyBoundaries": boundaries, "turns": len(boundaries), "users": users,
                                    "bytes": len(text.encode("utf-8")), "historyMode": mode, "excluded": excluded,
                                    "readAt": int(time.time() * 1000)}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -3530,7 +3523,14 @@ class Handler(BaseHTTPRequestHandler):
             result = agy_records.read_conversation(facts["transcript_path"],
                 engine_session_id=facts["engine_session_id"], host_session_id=facts["id"],
                 retained=facts["run_dir"], after_step=int(position) if position is not None else None)
-            rows = result["rows"]
+            session_key = "antigravity:" + facts["id"]
+            rows = []
+            for row in result["rows"]:
+                if "star" not in row and row.get("uuid"):
+                    star_key = item_keys.message_key(session_key, row["uuid"])
+                    if star_key:
+                        row = {**row, "star": {"key": star_key}}
+                rows.append(row)
             return {"schemaVersion": 1, "backend": source, "copy": "live", "events": rows,
                 "position": result["position"], "hasMore": False, "nextCursor": None, "status": "complete",
                 "retainedOriginal": "not known" if facts["run_dir"] is None else "read through the engine decoder"}
