@@ -420,3 +420,252 @@ def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, m
     with Store.reader(default_dir / "engine.sqlite3") as reader_b:
         assert CardsStore.get_card(reader_b, P)["card_ap"] == "[ap:CARDB1]"
         assert Room.over(reader_b).reports(program=P, include_also=True)["items"] == []
+
+
+# ----------------------------------------------------------------------------- Step 1 placement proofs ([ap:Z1UFJ7] §1.6)
+
+def _commit_unit_manifest(repo: Repo, *, kind: str, core: str, folder: str, node_uuid: str,
+                          profile: str | None = None, title: str = "Unit") -> None:
+    import oc_export_manifest as M
+
+    unit_manifest = {
+        "schema": M.UNIT_SCHEMA,
+        "unit_id": f"[ap:{core}]",
+        "unit_core": core,
+        "node_uuid": node_uuid,
+        "unit_kind": kind,
+        "program_profile": ("full" if profile is None else profile) if kind == "program" else None,
+        "layout_mode": "book",
+        "folder": folder,
+        "card_path": None,
+        "title": title,
+        "created_day_ny": "2026-10-28" if kind == "program" else None,
+        "updated_at": "2026-10-28T12:00:00Z",
+        "records": [],
+        "docks": [],
+        "artifacts": [],
+    }
+    index = (
+        M.load_index_manifest(repo.path)
+        if (repo.path / "manifest.json").is_file()
+        else M.empty_index_manifest("2026-10-28T12:00:00Z")
+    )
+    M.upsert_index_entry(index, unit_manifest, updated_at="2026-10-28T12:00:00Z")
+    with repo.bulk():
+        repo.write(f"{folder}/manifest.json", M.dump_manifest(unit_manifest))
+        repo.write("manifest.json", M.dump_manifest(index))
+        repo.add([f"{folder}/manifest.json", "manifest.json"])
+        repo.commit(f"Seed manifest for {kind} {core}\n")
+
+
+def test_proof1_legacy_null_started_at_program_resolves_from_manifest(world):
+    """Proof 1 ([ap:Z1UFJ7] §1.6): legacy program with started_at=NULL resolves via manifest.json."""
+    store, repo, wf = world
+    leg = "[ap:LEG001]"
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, lifecycle, export_opt_out) "
+            "VALUES (?, 'full', 'Sample Swarm', NULL, NULL, NULL)",
+            (leg,),
+        )
+    _commit_unit_manifest(
+        repo,
+        kind="program",
+        core="LEG001",
+        folder="programs/2026/10/28--LEG001--sample-swarm",
+        node_uuid="11111111-1111-4111-8111-111111111111",
+        profile="full",
+        title="Sample Swarm",
+    )
+    out = asyncio.run(
+        H.open_report(
+            wf,
+            about=leg,
+            name="Legacy report",
+            trigger="stop",
+            brief="Legacy brief",
+            program=leg,
+            by=S,
+            store=store,
+            repo=repo,
+            cards_sync=no_card_write,
+        )
+    )
+    expected = repo.path / "programs/2026/10/28--LEG001--sample-swarm/artifacts/REPT01"
+    assert expected.is_dir()
+    assert f"folder   {expected}" in out
+    assert all(v not in ("ancestors", "scry") for _, v, _ in wf.calls)
+
+
+def test_proof2_retitle_and_promotion_keep_manifest_recorded_folder(world):
+    """Proof 2 ([ap:Z1UFJ7] §1.6): manifest.json folder wins over retitled/re-dated Room program."""
+    store, repo, wf = world
+    with store.write("state") as tx:
+        tx.execute(
+            "UPDATE programs SET title = 'Retitled later', started_at = 1795904842.0, kind = 'full' WHERE id = ?",
+            (P,),
+        )
+    _commit_unit_manifest(
+        repo,
+        kind="program",
+        core="HTML01",
+        folder="programs/2026/10/15--HTML01--original-birth-name",
+        node_uuid="22222222-2222-4222-8222-222222222222",
+        profile="full",
+        title="Original birth name",
+    )
+    asyncio.run(
+        H.open_report(
+            wf,
+            about=P,
+            name="After retitle",
+            trigger="stop",
+            brief="Stable path",
+            program=P,
+            by=S,
+            store=store,
+            repo=repo,
+            cards_sync=no_card_write,
+        )
+    )
+    expected = repo.path / "programs/2026/10/15--HTML01--original-birth-name/artifacts/REPT01"
+    assert expected.is_dir()
+    assert H.oc_export.artifact_dir(repo.path, "REPT01") == expected
+    assert not list((repo.path / "programs").glob("2026/11/*HTML01*"))
+
+
+def test_proof3_unexported_null_started_at_program_fails_closed_before_capture(world):
+    """Proof 3 ([ap:Z1UFJ7] §1.6): unexported program with started_at=NULL refuses before capture or DB write."""
+    store, repo, wf = world
+    unexp = "[ap:UNEX01]"
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, lifecycle, export_opt_out) "
+            "VALUES (?, 'full', NULL, NULL, 'open', 0)",
+            (unexp,),
+        )
+    wf.calls.clear()
+    with pytest.raises(H.oc_export.ExportFailed) as exc_info:
+        asyncio.run(
+            H.open_report(
+                wf,
+                about=unexp,
+                name="Should refuse",
+                trigger="stop",
+                brief="Refuse before capture",
+                program=unexp,
+                by=S,
+                store=store,
+                repo=repo,
+                cards_sync=no_card_write,
+            )
+        )
+    assert exc_info.value.code == "program_folder_not_recorded"
+    assert not any(v == "point.capture" for _, v, _ in wf.calls)
+    assert store.read("SELECT COUNT(*) FROM prog_reports")[0][0] == 0
+
+
+def test_proof4_opted_out_program_opens_in_reports_folder_and_skips_commit(world):
+    """Proof 4 ([ap:Z1UFJ7] §1.6): export_opt_out=1 opens in reports/YYYY/MM/<ID> even with started_at=NULL."""
+    store, repo, wf = world
+    opt = "[ap:OPTO01]"
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, lifecycle, export_opt_out) "
+            "VALUES (?, 'full', 'Opted out', NULL, 'open', 1)",
+            (opt,),
+        )
+    asyncio.run(
+        H.open_report(
+            wf,
+            about=opt,
+            name="Opted out report",
+            trigger="stop",
+            brief="Opted out brief",
+            program=opt,
+            by=S,
+            clock=lambda: 1795904842.0,
+            store=store,
+            repo=repo,
+            cards_sync=no_card_write,
+        )
+    )
+    expected = repo.path / "reports/2026/11/REPT01"
+    assert expected.is_dir()
+    assert not list(repo.path.glob("programs/**/REPT01"))
+    folder = html_file(repo)
+    assert folder == expected
+    out = asyncio.run(
+        H.land_report(wf, R, by=S, store=store, repo=repo, no_commit=False, cards_sync=no_card_write)
+    )
+    assert "commit   none" in out
+
+
+def test_proof5_opted_in_dock_places_report_under_docks_and_refuses_unexported_dock(world, monkeypatch):
+    """Proof 5 ([ap:Z1UFJ7] §1.6): Settings.docks places report under docks/<AP>--<slug>/artifacts/<ID> and refuses unexported Dock."""
+    store, repo, wf = world
+    dock_uuid = "33333333-3333-4333-8333-333333333333"
+    unexp_dock_uuid = "44444444-4444-4444-8444-444444444444"
+    _commit_unit_manifest(
+        repo,
+        kind="dock",
+        core="DOCK01",
+        folder="docks/DOCK01--standing-docs",
+        node_uuid=dock_uuid,
+        title="Standing docs",
+    )
+    dock_settings = H.oc_export.Settings(
+        repository=repo.path,
+        configured=True,
+        docks=[
+            {"core": "DOCK01", "root_id": dock_uuid},
+            {"core": "DOCK99", "root_id": unexp_dock_uuid},
+        ],
+    )
+    monkeypatch.setattr(H.oc_export, "load_settings", lambda *_a, **_kw: dock_settings)
+
+    asyncio.run(
+        H.open_report(
+            wf,
+            about="[ap:DOCK01]",
+            under="[ap:DOCK01]",
+            name="Dock report",
+            trigger="request",
+            brief="Explain standing docs.",
+            program=None,
+            by=S,
+            clock=lambda: 1795904842.0,
+            store=store,
+            repo=repo,
+            cards_sync=no_card_write,
+        )
+    )
+    expected = repo.path / "docks/DOCK01--standing-docs/artifacts/REPT01"
+    assert expected.is_dir()
+    assert H.oc_export.artifact_dir(repo.path, "REPT01") == expected
+    assert all(v not in ("ancestors", "scry") for _, v, _ in wf.calls)
+
+    # Unexported opted-in Dock refuses dock_not_exported BEFORE capture.
+    wf.calls.clear()
+    rows_before = store.read("SELECT COUNT(*) FROM prog_reports")[0][0]
+    with pytest.raises(H.oc_export.ExportFailed) as exc_info:
+        asyncio.run(
+            H.open_report(
+                wf,
+                about="[ap:DOCK99]",
+                under="[ap:DOCK99]",
+                name="Unexported dock report",
+                trigger="request",
+                brief="Must refuse before capture.",
+                program=None,
+                by=S,
+                clock=lambda: 1795904842.0,
+                store=store,
+                repo=repo,
+                cards_sync=no_card_write,
+            )
+        )
+    assert exc_info.value.code == "dock_not_exported"
+    assert not any(v == "point.capture" for _, v, _ in wf.calls)
+    assert store.read("SELECT COUNT(*) FROM prog_reports")[0][0] == rows_before
+

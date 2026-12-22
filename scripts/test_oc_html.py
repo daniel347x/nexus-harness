@@ -1496,3 +1496,126 @@ def test_desk_open_requires_a_brief_and_accepts_one(world):
     opened(world, trigger='desk', brief='Explain the question on this Desk card.')
     assert report_row(world)['trigger_kind'] == 'desk'
     assert note(world, '[ap:RPT001]').startswith('**HTML report** · being written since ')
+
+
+# ----------------------------------------------------------------------------- Step 1 proofs ([ap:Z1UFJ7] §1.6, [ap:DY782K])
+
+def test_proof6_stop_and_wave_require_program_and_reuse_preserves_home_program(world):
+    """Proof 6 ([ap:Z1UFJ7] §1.6): stop/wave require --program; --reuse preserves home_program and refuses conflict."""
+    for trig in ('stop', 'wave'):
+        world['pages'].calls.clear()
+        with pytest.raises(H.Refused, match=r'requires --program'):
+            opened(world, program=None, trigger=trig, brief='')
+        assert not world['pages'].writes()
+        assert world['store'].read('SELECT COUNT(*) FROM prog_reports')[0][0] == 0
+
+    # Open homed report on [ap:PROGAA], then reuse with program=None -> preserves home_program, start, and receipt['root'].
+    opened(world, program='[ap:PROGAA]', trigger='stop', brief='First brief.')
+    assert report_row(world)['home_program'] == '[ap:PROGAA]'
+
+    receipt_reuse = {}
+    world['clock']['now'] += 300
+    lines_reuse = opened(
+        world,
+        program=None,
+        trigger='wave',
+        brief='Second wave brief.',
+        reuse='[ap:RPT001]',
+        by='ses_second',
+        receipt_out=receipt_reuse,
+    )
+    assert report_row(world)['home_program'] == '[ap:PROGAA]'
+    assert receipt_reuse['root'] == '[ap:PROGAA]'
+    argv = receipt_reuse['report']['start']
+    assert '--program' in argv and argv[argv.index('--program') + 1] == '[ap:PROGAA]'
+    assert '--no-map' in argv
+    assert 'Home → [ap:PROGAA]' in note(world, '[ap:RPT001]').split('\n\n', 1)[0]
+    assert any(line.startswith('start    ') and '--program [ap:PROGAA]' in line for line in lines_reuse)
+
+    # Reusing with a conflicting --program refuses home_program_conflict before any write.
+    world['pages'].calls.clear()
+    with pytest.raises(H.Refused, match='home_program_conflict'):
+        opened(
+            world,
+            program='[ap:OTHER1]',
+            trigger='wave',
+            brief='Wrong program.',
+            reuse='[ap:RPT001]',
+            by='ses_third',
+        )
+    assert not world['pages'].writes()
+    assert report_row(world)['home_program'] == '[ap:PROGAA]'
+
+
+def test_proof9_reuse_emits_distinct_brief_key_and_starts_fresh_writer_via_real_oc_seat(world, monkeypatch):
+    """Proof 9 ([ap:Z1UFJ7] §1.6 / [ap:DY782K]): --reuse emits --key html-report:<ID>:brief:<seq> so cmd_quick launches a fresh writer."""
+    store = world['store']
+    _prepare_seat_store(store, seed_prose_writers=True)
+    monkeypatch.setattr(oc_client, 'oc_create_session', lambda **_kw: {'id': 'ses_unexpected'})
+
+    fake_host = _FakeEngineHost(store)
+    room = Room.over(store)
+    parser = oc_seat.build_parser()
+
+    # Brief seq=1
+    receipt1 = {}
+    opened(world, program='[ap:PROGAA]', trigger='stop', brief='First brief.', receipt_out=receipt1)
+    argv1 = receipt1['report']['start']
+    assert '--key' in argv1 and argv1[argv1.index('--key') + 1] == 'html-report:RPT001:brief:1'
+    parsed1 = parser.parse_args(argv1[2:])
+    seat_r1 = {}
+    rc1 = oc_seat.cmd_quick(
+        parsed1,
+        store=store,
+        room=room,
+        host=fake_host,
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_r1,
+    )
+    assert rc1 == 0 and seat_r1['allocation'] == 'created'
+    s1 = seat_r1['session']
+
+    # Brief seq=2 via --reuse
+    world['clock']['now'] += 300
+    receipt2 = {}
+    opened(
+        world,
+        program='[ap:PROGAA]',
+        trigger='wave',
+        brief='Second brief after writer died.',
+        reuse='[ap:RPT001]',
+        by='ses_second',
+        receipt_out=receipt2,
+    )
+    argv2 = receipt2['report']['start']
+    assert '--key' in argv2 and argv2[argv2.index('--key') + 1] == 'html-report:RPT001:brief:2'
+    parsed2 = parser.parse_args(argv2[2:])
+    seat_r2 = {}
+    rc2 = oc_seat.cmd_quick(
+        parsed2,
+        store=store,
+        room=room,
+        host=fake_host,
+        env={'OPENCODE_SESSION_ID': 'ses_second'},
+        receipt=seat_r2,
+    )
+    assert rc2 == 0 and seat_r2['allocation'] == 'created'
+    s2 = seat_r2['session']
+    assert s2 != s1
+    assert len(fake_host.calls) == 2
+
+    # Retrying seq=2's exact command dedupes idempotently to s2.
+    seat_r2_retry = {}
+    rc2_retry = oc_seat.cmd_quick(
+        parsed2,
+        store=store,
+        room=room,
+        host=fake_host,
+        env={'OPENCODE_SESSION_ID': 'ses_second'},
+        receipt=seat_r2_retry,
+    )
+    assert rc2_retry == 0
+    assert seat_r2_retry['allocation'] == 'adopted'
+    assert seat_r2_retry['session'] == s2
+    assert len(fake_host.calls) == 2
+

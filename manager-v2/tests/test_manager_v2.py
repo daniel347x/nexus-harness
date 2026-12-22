@@ -1535,3 +1535,90 @@ def test_neon_tool_payload_single_call_truncation_and_404s(tmp_path, monkeypatch
         with pytest.raises(marks_bridge.MarkBridgeError) as archived_exc:
             reader.tool_payload(room, NEON_SID, "agy-step-2")
     assert archived_exc.value.code == 404 and archived_exc.value.status == "tool_call_not_found"
+
+
+def test_proof7_v2_reports_and_card_project_landed_address_and_include_also(tmp_path, monkeypatch):
+    """Proof 7 ([ap:Z1UFJ7] rev 1.2 §2.2): /api/v2/reports honors include_also (rejecting invalid booleans 400 schema)
+    and both /api/v2/reports and /api/v2/programs/<P>/card project address via phone_links_server.address for landed only."""
+    import phone_links_server
+
+    _ensure_store(cards=True)
+    remote_cfg = tmp_path / "pane-remote.json"
+    remote_cfg.write_text(json.dumps({"origin": "https://host1-test.tailnet.ts.net"}), encoding="utf-8")
+    monkeypatch.setattr(phone_links_server, "LIVE_REMOTE_CONFIG", remote_cfg)
+    monkeypatch.setattr(phone_links_server, "REMOTE_CONFIG", remote_cfg)
+
+    _write_state("INSERT INTO programs (id, kind, title, lifecycle) VALUES ('[ap:PROG01]', 'quick', 'Home prog', 'open')")
+    _write_state("INSERT INTO programs (id, kind, title, lifecycle) VALUES ('[ap:PROG02]', 'full', 'Also prog', 'open')")
+    _write_prog(
+        "INSERT INTO prog_cards (program, purpose_text, updated_at, version) "
+        "VALUES ('[ap:PROG01]', 'Home purpose', 1800000010.0, 1)"
+    )
+    _write_prog(
+        "INSERT INTO prog_cards (program, purpose_text, updated_at, version) "
+        "VALUES ('[ap:PROG02]', 'Also purpose', 1800000010.0, 1)"
+    )
+    _write_prog(
+        "INSERT INTO prog_reports (report_ap, title, home_program, about_ref, trigger_kind, state, "
+        "artifact_path, html_sha256, created_at, landed_at, updated_at, version) "
+        "VALUES ('[ap:RPT001]', 'Landed report', '[ap:PROG01]', '[ap:PROG01]', 'stop', 'landed', "
+        "'programs/2026/12/quick/18--PROG01--home-prog/artifacts/RPT001/index.html', ?, 1800000100.0, 1800000200.0, 1800000200.0, 2)",
+        ("a" * 64,),
+    )
+    _write_prog(
+        "INSERT INTO prog_report_links (report_ap, target_ap, link_kind) "
+        "VALUES ('[ap:RPT001]', '[ap:PROG02]', 'also_program')"
+    )
+    _write_prog(
+        "INSERT INTO prog_reports (report_ap, title, home_program, about_ref, trigger_kind, state, "
+        "created_at, version) "
+        "VALUES ('[ap:RPT002]', 'Writing report', '[ap:PROG01]', '[ap:PROG01]', 'wave', 'writing', 1800000300.0, 1)"
+    )
+
+    # 1. GET /api/v2/reports?program=[ap:PROG02]&include_also=1 includes RPT001 with canonical address.
+    h_also = FakeHandler()
+    assert v2server.dispatch(h_also, "/api/v2/reports", "program=[ap:PROG02]&include_also=1") is True
+    _k, code, body = h_also.answer
+    assert code == 200 and body["ok"] is True
+    assert [item["report_ap"] for item in body["items"]] == ["[ap:RPT001]"]
+    assert body["items"][0]["address"] == "https://host1-test.tailnet.ts.net:8505/r/RPT001/"
+    assert "address_error" not in body["items"][0]
+
+    # 2. Default include_also=False excludes also_program reports on PROG02.
+    h_default = FakeHandler()
+    assert v2server.dispatch(h_default, "/api/v2/reports", "program=[ap:PROG02]") is True
+    _k, code, body = h_default.answer
+    assert code == 200 and body["items"] == []
+
+    # 3. Invalid include_also refuses 400 schema.
+    h_bad = FakeHandler()
+    assert v2server.dispatch(h_bad, "/api/v2/reports", "program=[ap:PROG02]&include_also=bogus") is True
+    _k, code, err_body = h_bad.answer
+    assert code == 400 and err_body["status"] == "schema"
+
+    # 4. Home program reports list sets address for landed and None for writing.
+    h_home = FakeHandler()
+    assert v2server.dispatch(h_home, "/api/v2/reports", "program=[ap:PROG01]&include_also=1") is True
+    _k, code, body = h_home.answer
+    assert code == 200
+    by_ap = {item["report_ap"]: item for item in body["items"]}
+    assert by_ap["[ap:RPT001]"]["address"] == "https://host1-test.tailnet.ts.net:8505/r/RPT001/"
+    assert by_ap["[ap:RPT002]"]["address"] is None
+    assert "address_error" not in by_ap["[ap:RPT002]"]
+
+    # 5. /api/v2/programs/<P>/card applies the exact same address rule.
+    h_card1 = FakeHandler()
+    assert v2server.dispatch(h_card1, "/api/v2/programs/[ap:PROG01]/card", "") is True
+    _k, code, card1 = h_card1.answer
+    assert code == 200
+    card1_by_ap = {item["report_ap"]: item for item in card1["reports"]}
+    assert card1_by_ap["[ap:RPT001]"]["address"] == "https://host1-test.tailnet.ts.net:8505/r/RPT001/"
+    assert card1_by_ap["[ap:RPT002]"]["address"] is None
+
+    h_card2 = FakeHandler()
+    assert v2server.dispatch(h_card2, "/api/v2/programs/[ap:PROG02]/card", "") is True
+    _k, code, card2 = h_card2.answer
+    assert code == 200
+    assert [item["report_ap"] for item in card2["reports"]] == ["[ap:RPT001]"]
+    assert card2["reports"][0]["address"] == "https://host1-test.tailnet.ts.net:8505/r/RPT001/"
+
